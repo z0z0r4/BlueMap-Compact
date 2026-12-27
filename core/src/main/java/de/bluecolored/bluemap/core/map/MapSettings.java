@@ -61,6 +61,18 @@ public interface MapSettings extends RenderSettings {
 
     boolean isCheckForRemovedRegions();
 
+    default boolean isActivityMaskEnabled() {
+        return false;
+    }
+
+    default long getActivityMinInhabitedTime() {
+        return 6000L;
+    }
+
+    default int getActivityRadius() {
+        return 128;
+    }
+
     @Override
     default boolean isSaveHiresLayer() {
         return isEnableHires();

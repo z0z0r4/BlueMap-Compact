@@ -82,6 +82,7 @@ public class BmMap {
 
     private final HiresModelManager hiresModelManager;
     private final LowresTileManager lowresTileManager;
+    @Getter private final ActivityMaskScanner activityMask;
 
     private final ConcurrentHashMap<String, MarkerSet> markerSets;
 
@@ -119,6 +120,10 @@ public class BmMap {
                 settings,
                 new Grid(settings.getHiresTileSize(), 2)
         );
+
+        this.activityMask = settings.isActivityMaskEnabled()
+                ? ActivityMaskScanner.scan(world, settings.getActivityMinInhabitedTime(), settings.getActivityRadius())
+                : null;
 
         this.lowresTileManager = new LowresTileManager(
                 storage,

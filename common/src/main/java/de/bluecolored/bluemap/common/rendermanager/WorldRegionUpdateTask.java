@@ -29,6 +29,7 @@ import com.flowpowered.math.vector.Vector2l;
 import de.bluecolored.bluemap.common.debug.DebugDump;
 import de.bluecolored.bluemap.common.rendermanager.serialization.SerializableRenderTask;
 import de.bluecolored.bluemap.core.logger.Logger;
+import de.bluecolored.bluemap.core.map.ActivityMaskScanner;
 import de.bluecolored.bluemap.core.map.BmMap;
 import de.bluecolored.bluemap.core.map.renderstate.TileActionResolver.ActionAndNextState;
 import de.bluecolored.bluemap.core.map.renderstate.TileActionResolver.BoundsSituation;
@@ -384,7 +385,12 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
             }
         }
 
-        return chunksAreInhabited ? null : TileState.LOW_INHABITED_TIME;
+        if (!chunksAreInhabited) return TileState.LOW_INHABITED_TIME;
+        ActivityMaskScanner activityMask = map.getActivityMask();
+        if (activityMask != null && !activityMask.isTileActive(tile.getX(), tile.getY(), tileGrid, chunkGrid)) {
+            return TileState.LOW_INHABITED_TIME;
+        }
+        return null;
     }
 
     private long getRegionLastUpdated() {

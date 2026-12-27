@@ -64,7 +64,7 @@ public class MCAWorld implements World {
     private final DataPack dataPack;
 
     private final DimensionType dimensionType;
-    private final Path dimensionFolder;
+    @Getter private final Path dimensionFolder;
 
     private final ChunkGrid<Chunk> blockChunkGrid;
     private final ChunkGrid<MCAEntityChunk> entityChunkGrid;

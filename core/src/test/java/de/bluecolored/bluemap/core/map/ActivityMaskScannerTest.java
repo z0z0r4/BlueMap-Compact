@@ -1,0 +1,38 @@
+package de.bluecolored.bluemap.core.map;
+
+import de.bluecolored.bluemap.core.util.Grid;
+import org.junit.jupiter.api.Test;
+
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+public class ActivityMaskScannerTest {
+
+    @Test
+    public void testEuclideanDilationAndTileLookup() {
+        Set<Long> seeds = Set.of(ActivityMaskScanner.chunkKey(0, 0));
+        Set<Long> active = ActivityMaskScanner.dilateEuclidean(seeds, 128);
+        ActivityMaskScanner scanner = new ActivityMaskScanner(seeds, active, 128);
+
+        // Origin and cardinal radius boundary (8 chunks * 16 = 128 blocks) are INSIDE
+        assertTrue(scanner.isChunkActive(0, 0));
+        assertTrue(scanner.isChunkActive(8, 0));
+        assertTrue(scanner.isChunkActive(-8, 0));
+        assertTrue(scanner.isChunkActive(0, 8));
+        assertTrue(scanner.isChunkActive(0, -8));
+
+        // Chebyshev corner (8, 8) -> distance = 128 * sqrt(2) ~= 181 > 128 -> OUTSIDE
+        assertFalse(scanner.isChunkActive(8, 8));
+        assertFalse(scanner.isChunkActive(-8, -8));
+        assertFalse(scanner.isChunkActive(9, 0));
+
+        // Tile lookup (32x32 hires tile = 2x2 chunks)
+        Grid tileGrid = new Grid(32, 2);
+        Grid chunkGrid = new Grid(16);
+        assertTrue(scanner.isTileActive(0, 0, tileGrid, chunkGrid));
+        assertFalse(scanner.isTileActive(10, 10, tileGrid, chunkGrid));
+    }
+
+}

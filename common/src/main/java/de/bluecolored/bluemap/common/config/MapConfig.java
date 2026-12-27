@@ -80,6 +80,10 @@ public class MapConfig implements MapSettings {
     private long minInhabitedTime = 0;
     private int minInhabitedTimeRadius = 0;
 
+    private boolean activityMaskEnabled = false;
+    private long activityMinInhabitedTime = 6000L;
+    private int activityRadius = 128;
+
     private boolean renderEdges = true;
     private int edgeLightStrength = 15;
 
