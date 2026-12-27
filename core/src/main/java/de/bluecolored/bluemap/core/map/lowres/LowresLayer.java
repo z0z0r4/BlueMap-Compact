@@ -36,6 +36,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -52,6 +53,7 @@ public class LowresLayer {
     private static final Vector2iCache VECTOR_2_I_CACHE = new Vector2iCache();
 
     private final GridStorage storage;
+    private final String format;
 
     private final Grid tileGrid;
     private final int lodFactor;
@@ -68,7 +70,15 @@ public class LowresLayer {
             GridStorage storage, Grid tileGrid, int lodFactor,
             int lod, @Nullable LowresLayer nextLayer
     ) {
+        this(storage, tileGrid, lodFactor, lod, nextLayer, "png");
+    }
+
+    public LowresLayer(
+            GridStorage storage, Grid tileGrid, int lodFactor,
+            int lod, @Nullable LowresLayer nextLayer, String format
+    ) {
         this.storage = storage;
+        this.format = format;
 
         this.tileGrid = tileGrid;
         this.lodFactor = lodFactor;
@@ -147,7 +157,7 @@ public class LowresLayer {
 
         // save the tile
         try {
-            storage.write(tilePos.getX(), tilePos.getY(), tile::save);
+            storage.write(tilePos.getX(), tilePos.getY(), (OutputStream out) -> tile.save(out, format));
         } catch (Exception e) {
             tile.markModified();
             Logger.global.logError("Failed to save tile " + tilePos + " (lod: " + lod + ")", e);

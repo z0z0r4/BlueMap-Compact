@@ -21,6 +21,7 @@ dependencies {
     }
     api ( libs.lz4 )
     api ( libs.zstd.jni )
+    api ( libs.webp.imageio )
 }
 
 tasks.register("zipResourceExtensions", type = Zip::class) {

@@ -41,8 +41,12 @@ public class FileStorage implements Storage {
     private final LoadingCache<String, FileMapStorage> mapStorages;
 
     public FileStorage(Path root, Compression compression, boolean atomic) {
+        this(root, compression, atomic, "png");
+    }
+
+    public FileStorage(Path root, Compression compression, boolean atomic, String lowresFormat) {
         this.root = root;
-        mapStorages = Caches.build(id -> new FileMapStorage(root.resolve(id), compression, atomic));
+        mapStorages = Caches.build(id -> new FileMapStorage(root.resolve(id), compression, atomic, lowresFormat));
     }
 
     @Override

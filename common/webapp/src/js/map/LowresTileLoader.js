@@ -63,7 +63,8 @@ export class LowresTileLoader {
     }
 
     load = (tileX, tileZ, cancelCheck = () => false, force = false) => {
-        let tileUrl = this.tilePath + this.lod + "/" + pathFromCoords(tileX, tileZ) + '.png';
+        let ext = this.tileSettings.format || 'png';
+        let tileUrl = this.tilePath + this.lod + "/" + pathFromCoords(tileX, tileZ) + '.' + ext;
 
         //await this.loadBlocker();
         return new Promise((resolve, reject) => {

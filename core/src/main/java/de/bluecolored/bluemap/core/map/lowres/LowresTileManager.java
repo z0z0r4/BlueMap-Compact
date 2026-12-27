@@ -36,6 +36,7 @@ public class LowresTileManager implements TileMetaConsumer {
 
     private final Grid tileGrid;
     private final int lodFactor, lodCount;
+    private final String format;
 
     private final LowresLayer[] layers;
 
@@ -43,11 +44,12 @@ public class LowresTileManager implements TileMetaConsumer {
         this.tileGrid = tileGrid;
         this.lodFactor = lodFactor;
         this.lodCount = lodCount;
+        this.format = storage.getLowresFormat();
 
         this.layers = new LowresLayer[lodCount];
         for (int i = lodCount - 1; i >= 0; i--) {
             this.layers[i] = new LowresLayer(storage.lowresTiles(i + 1), tileGrid, lodFactor, i + 1,
-                    (i == lodCount - 1) ? null : layers[i + 1]);
+                    (i == lodCount - 1) ? null : layers[i + 1], this.format);
         }
     }
 
@@ -85,6 +87,10 @@ public class LowresTileManager implements TileMetaConsumer {
 
     public int getLodFactor() {
         return lodFactor;
+    }
+
+    public String getFormat() {
+        return format;
     }
 
     @Override

@@ -40,6 +40,13 @@ public interface MapStorage {
     GridStorage lowresTiles(int lod);
 
     /**
+     * Returns the image format used for lowres-tiles (e.g. "png" or "webp").
+     */
+    default String getLowresFormat() {
+        return "png";
+    }
+
+    /**
      * Returns a {@link GridStorage} for the tile-state (meta-) data of this map
      */
     GridStorage tileState();

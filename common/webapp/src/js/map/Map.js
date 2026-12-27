@@ -78,7 +78,8 @@ export class Map {
 			lowres: {
 				tileSize: {x: 32, z: 32},
 				lodFactor: 5,
-				lodCount: 3
+				lodCount: 3,
+				format: "png"
 			},
 			perspectiveView: false,
 			flatView: false,
@@ -200,7 +201,8 @@ export class Map {
 				this.data.lowres = {
 					tileSize: {...this.data.lowres.tileSize, ...vecArrToObj(worldSettings.lowres.tileSize, true)},
 					lodFactor: worldSettings.lowres.lodFactor !== undefined ? worldSettings.lowres.lodFactor : this.data.lowres.lodFactor,
-					lodCount: worldSettings.lowres.lodCount !== undefined ? worldSettings.lowres.lodCount : this.data.lowres.lodCount
+					lodCount: worldSettings.lowres.lodCount !== undefined ? worldSettings.lowres.lodCount : this.data.lowres.lodCount,
+					format: worldSettings.lowres.format !== undefined ? worldSettings.lowres.format : this.data.lowres.format
 				};
 
 				this.data.perspectiveView = worldSettings.perspectiveView !== undefined ? worldSettings.perspectiveView : this.data.perspectiveView;

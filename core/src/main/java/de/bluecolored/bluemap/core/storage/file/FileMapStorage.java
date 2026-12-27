@@ -50,6 +50,7 @@ public class FileMapStorage implements MapStorage {
     private final Path root;
     private final Compression compression;
     private final boolean atomic;
+    private final String lowresFormat;
 
     private final GridStorage hiresGridStorage;
     private final LoadingCache<Integer, GridStorage> lowresGridStorages;
@@ -58,9 +59,14 @@ public class FileMapStorage implements MapStorage {
     private final GridStorage regionStateStorage;
 
     public FileMapStorage(Path root, Compression compression, boolean atomic) {
+        this(root, compression, atomic, "png");
+    }
+
+    public FileMapStorage(Path root, Compression compression, boolean atomic, String lowresFormat) {
         this.root = root;
         this.compression = compression;
         this.atomic = atomic;
+        this.lowresFormat = normalizeLowresFormat(lowresFormat);
 
         this.hiresGridStorage = new FileGridStorage(
                 root.resolve(TILES_PATH).resolve("0"),
@@ -71,7 +77,7 @@ public class FileMapStorage implements MapStorage {
 
         this.lowresGridStorages = Caches.build(lod -> new FileGridStorage(
                 root.resolve(TILES_PATH).resolve(String.valueOf(lod)),
-                ".png",
+                "." + this.lowresFormat,
                 Compression.NONE,
                 atomic
         ));
@@ -107,6 +113,20 @@ public class FileMapStorage implements MapStorage {
     @Override
     public GridStorage lowresTiles(int lod) {
         return lowresGridStorages.get(lod);
+    }
+
+    @Override
+    public String getLowresFormat() {
+        return lowresFormat;
+    }
+
+    private static String normalizeLowresFormat(String format) {
+        if (format == null) return "png";
+        String lower = format.trim().toLowerCase();
+        return switch (lower) {
+            case "webp", "png" -> lower;
+            default -> throw new IllegalArgumentException("Unsupported lowres-format: '" + format + "' (expected 'png' or 'webp')");
+        };
     }
 
     @Override

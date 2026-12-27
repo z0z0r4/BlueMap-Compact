@@ -77,7 +77,7 @@ public class MapStorageRequestHandler extends HttpGetHandler {
 
                 HttpResponse response = new HttpResponse(HttpStatusCode.OK);
                 if (lod == 0) response.setHeader("Content-Type", "application/octet-stream");
-                else response.setHeader("Content-Type", "image/png");
+                else response.setHeader("Content-Type", "webp".equalsIgnoreCase(mapStorage.getLowresFormat()) ? "image/webp" : "image/png");
 
                 return StreamUtil.closeOnError(in, data -> writeToResponse(data, response, request, requestGzipped));
             }
@@ -116,6 +116,7 @@ public class MapStorageRequestHandler extends HttpGetHandler {
             } else if (
                     compression != Compression.GZIP &&
                     !response.hasHeaderValue("Content-Type", "image/png") &&
+                    !response.hasHeaderValue("Content-Type", "image/webp") &&
                     acceptsEncoding(request, Compression.GZIP.getId())
             ) {
                 response.setHeader("Content-Encoding", Compression.GZIP.getId());

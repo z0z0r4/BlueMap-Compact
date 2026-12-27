@@ -40,15 +40,24 @@ public class FileConfig extends StorageConfig {
     private Path root = Path.of("bluemap", "web", "maps");
     private String compression = Compression.GZIP.getKey().getFormatted();
     private int compressionLevel = Compression.DEFAULT_ZSTD_LEVEL;
+    private String lowresFormat = "webp";
     private boolean atomic = true;
 
     public Compression getCompression() throws ConfigurationException {
         return parseKey(Compression.REGISTRY, compression, "compression").withLevel(compressionLevel);
     }
 
+    public String getLowresFormat() throws ConfigurationException {
+        String lower = lowresFormat == null ? "png" : lowresFormat.trim().toLowerCase();
+        if (!lower.equals("png") && !lower.equals("webp")) {
+            throw new ConfigurationException("Invalid lowres-format '" + lowresFormat + "'. Available formats: png, webp");
+        }
+        return lower;
+    }
+
     @Override
     public FileStorage createStorage() throws ConfigurationException {
-        return new FileStorage(root, getCompression(), atomic);
+        return new FileStorage(root, getCompression(), atomic, getLowresFormat());
     }
 
 }

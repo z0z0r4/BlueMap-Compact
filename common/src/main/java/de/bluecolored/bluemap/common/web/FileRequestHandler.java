@@ -159,6 +159,7 @@ public class FileRequestHandler extends HttpGetHandler {
         return switch (fileEnding) {
             case "json" -> "application/json";
             case "png" -> "image/png";
+            case "webp" -> "image/webp";
             case "jpg",
                  "jpeg",
                  "jpe" -> "image/jpeg";
