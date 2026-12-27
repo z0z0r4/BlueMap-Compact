@@ -27,37 +27,70 @@ package de.bluecolored.bluemap.core.map.hires;
 import de.bluecolored.bluemap.core.util.math.VectorM3f;
 import de.bluecolored.bluemap.core.util.stream.CountingOutputStream;
 
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 @SuppressWarnings("unused")
 public class PRBMWriter implements Closeable {
 
-    // Version 2: implicit per-quad indexing (4 vertices per quad stored, no index buffer on wire).
-    // Client synthesizes indices (0,1,2,0,2,3) per quad. Material groups use index units (quad * 6).
-    private static final int FORMAT_VERSION = 2;
-    private static final int HEADER_BITS = 0b0_0_0_00111; // indexed (no on wire) _ indices-type (-) _ endianness (little) _ attribute-nr (7)
+    // Version 3 (L2 / bmt_a):
+    //   - Class A full-block axis-aligned 1x1 unit quads: compact SoA face-stream
+    //     grouped by (dir, materialIndex), sorted by (plane, v, u), flat delta varints,
+    //     1B AO (4x2b exact), 1B light, 1B flags (uvId|diagFlip|hasTint), tile RGB palette.
+    //   - Escape stream: lossless 4-vertex implicit-quad layout (L1) for non-unit/angled/flagged quads.
+    //   - Client decodes into unified 4-vert/quad TypedArrays + O(1) shared procedural index buffer.
+    private static final int FORMAT_VERSION = 3;
+    private static final int HEADER_BITS = 0b0_0_0_00111;
 
-    private static final int ATTRIBUTE_TYPE_FLOAT = 0;
-    private static final int ATTRIBUTE_TYPE_INTEGER = 1 << 7;
+    // dir -> {planeAxis, uAxis, vAxis}
+    private static final int[][] AXIS_MAP = {
+            {0, 2, 1}, // 0: +X
+            {0, 2, 1}, // 1: -X
+            {1, 0, 2}, // 2: +Y
+            {1, 0, 2}, // 3: -Y
+            {2, 0, 1}, // 4: +Z
+            {2, 0, 1}, // 5: -Z
+    };
 
-    private static final int ATTRIBUTE_NOT_NORMALIZED = 0;
-    private static final int ATTRIBUTE_NORMALIZED = 1 << 6;
+    // Normalized signed-byte normal for each axis dir (matches writeNormalizedSignedByteValue)
+    private static final byte[][] DIR_NORMALS = {
+            {127, 0, 0},   // +X
+            {-127, 0, 0},  // -X
+            {0, 127, 0},   // +Y
+            {0, -127, 0},  // -Y
+            {0, 0, 127},   // +Z
+            {0, 0, -127},  // -Z
+    };
 
-    private static final int ATTRIBUTE_CARDINALITY_SCALAR = 0;
-    private static final int ATTRIBUTE_CARDINALITY_2D_VEC = 1 << 4;
-    private static final int ATTRIBUTE_CARDINALITY_3D_VEC = 2 << 4;
-    private static final int ATTRIBUTE_CARDINALITY_4D_VEC = 3 << 4;
+    // Base CCW (du, dv) corner order for each dir so (c1-c0) x (c2-c0) points along dir
+    private static final int[][][] DIR_CORNERS = {
+            {{0, 0}, {0, 1}, {1, 1}, {1, 0}}, // +X
+            {{0, 0}, {1, 0}, {1, 1}, {0, 1}}, // -X
+            {{0, 0}, {0, 1}, {1, 1}, {1, 0}}, // +Y
+            {{0, 0}, {1, 0}, {1, 1}, {0, 1}}, // -Y
+            {{0, 0}, {1, 0}, {1, 1}, {0, 1}}, // +Z
+            {{0, 0}, {0, 1}, {1, 1}, {1, 0}}, // -Z
+    };
 
-    private static final int ATTRIBUTE_ENCODING_SIGNED_32BIT_FLOAT = 1;
-    private static final int ATTRIBUTE_ENCODING_SIGNED_8BIT_INT = 3;
-    private static final int ATTRIBUTE_ENCODING_SIGNED_16BIT_INT = 4;
-    private static final int ATTRIBUTE_ENCODING_SIGNED_32BIT_INT = 6;
-    private static final int ATTRIBUTE_ENCODING_UNSIGNED_8BIT_INT = 7;
-    private static final int ATTRIBUTE_ENCODING_UNSIGNED_16BIT_INT = 8;
-    private static final int ATTRIBUTE_ENCODING_UNSIGNED_32BIT_INT = 10;
+    // All 8 axis-aligned unit-square UV mappings (4 rotations x 2 flips) in corner order 0..3
+    private static final int[][][] UV_MAPS_8 = {
+            {{0, 0}, {0, 1}, {1, 1}, {1, 0}},
+            {{0, 1}, {1, 1}, {1, 0}, {0, 0}},
+            {{1, 1}, {1, 0}, {0, 0}, {0, 1}},
+            {{1, 0}, {0, 0}, {0, 1}, {1, 1}},
+            {{0, 0}, {1, 0}, {1, 1}, {0, 1}},
+            {{1, 0}, {1, 1}, {0, 1}, {0, 0}},
+            {{1, 1}, {0, 1}, {0, 0}, {1, 0}},
+            {{0, 1}, {0, 0}, {1, 0}, {1, 1}},
+    };
 
     private final CountingOutputStream out;
 
@@ -67,22 +100,205 @@ public class PRBMWriter implements Closeable {
 
     public void write(ArrayTileModel model) throws IOException {
         QuadData quads = buildQuads(model);
-        int vertCount = quads.quadCount * 4;
 
-        out.write(FORMAT_VERSION); // version - 1 byte
-        out.write(HEADER_BITS); // format info - 1 byte
-        write3byteValue(vertCount); // number of values (4 per quad) - 3 bytes
-        write3byteValue(0); // number of indices (0 on wire; synthesized on client) - 3 bytes
+        // Tile RGB color palette: index 0 is always implicit white (255,255,255)
+        List<Integer> palette = new ArrayList<>();
+        palette.add(0xFFFFFF);
+        Map<Integer, Integer> paletteMap = new HashMap<>();
+        paletteMap.put(0xFFFFFF, 0);
 
-        writePositionArray(quads);
-        writeNormalArray(quads);
-        writeColorArray(quads);
-        writeUvArray(quads);
-        writeAoArray(quads);
-        writeBlocklightArray(quads);
-        writeSunlightArray(quads);
+        List<ClassAQuad> classA = new ArrayList<>(quads.quadCount);
+        int[] escapeIdx = new int[quads.quadCount];
+        int escCount = 0;
 
-        writeMaterialGroups(quads);
+        for (int q = 0; q < quads.quadCount; q++) {
+            ClassAQuad ca = tryClassifyClassA(quads, q, palette, paletteMap);
+            if (ca != null) {
+                classA.add(ca);
+            } else {
+                escapeIdx[escCount++] = q;
+            }
+        }
+
+        // Group Class A by (dir, materialIndex), sorted by (plane, v, u)
+        classA.sort(Comparator
+                .comparingInt((ClassAQuad c) -> c.dir)
+                .thenComparingInt(c -> c.mat)
+                .thenComparingInt(c -> c.plane)
+                .thenComparingInt(c -> c.v)
+                .thenComparingInt(c -> c.u));
+
+        List<int[]> caGroups = new ArrayList<>();
+        int gi = 0;
+        while (gi < classA.size()) {
+            int d = classA.get(gi).dir;
+            int m = classA.get(gi).mat;
+            int start = gi;
+            gi++;
+            while (gi < classA.size() && classA.get(gi).dir == d && classA.get(gi).mat == m) {
+                gi++;
+            }
+            caGroups.add(new int[] { d, m, gi - start });
+        }
+
+        int caCount = classA.size();
+        int totalVerts = (caCount + escCount) * 4;
+
+        // --- Header (16 bytes) ---
+        out.write(FORMAT_VERSION);
+        out.write(HEADER_BITS);
+        write3byteValue(totalVerts);
+        write3byteValue(0); // implicit quad indices synthesized on client
+        write4byteValue(caGroups.size());
+        write4byteValue(caCount);
+
+        // --- Color palette ---
+        write2byteValue(palette.size());
+        if (palette.size() > 1) {
+            byte[] palBuf = new byte[(palette.size() - 1) * 3];
+            for (int i = 1; i < palette.size(); i++) {
+                int rgb = palette.get(i);
+                int o = (i - 1) * 3;
+                palBuf[o]     = (byte) ((rgb >> 16) & 0xFF);
+                palBuf[o + 1] = (byte) ((rgb >> 8) & 0xFF);
+                palBuf[o + 2] = (byte) (rgb & 0xFF);
+            }
+            out.write(palBuf);
+        }
+
+        // --- Class A group headers ---
+        if (!caGroups.isEmpty()) {
+            byte[] gh = new byte[caGroups.size() * 9];
+            for (int i = 0; i < caGroups.size(); i++) {
+                int[] g = caGroups.get(i);
+                int o = i * 9;
+                gh[o] = (byte) g[0];
+                putIntLE(gh, o + 1, g[1]);
+                putIntLE(gh, o + 5, g[2]);
+            }
+            out.write(gh);
+        }
+
+        // --- Class A SoA streams ---
+        ByteArrayOutputStream coordsOut = new ByteArrayOutputStream(caCount * 3);
+        byte[] aoBuf = new byte[caCount];
+        byte[] lightBuf = new byte[caCount];
+        byte[] flagsBuf = new byte[caCount];
+        ByteArrayOutputStream tintOut = new ByteArrayOutputStream(caCount / 2);
+
+        int idx = 0;
+        for (int[] g : caGroups) {
+            int count = g[2];
+            int prevP = 0, prevV = 0, prevU = 0;
+            for (int k = 0; k < count; k++) {
+                ClassAQuad c = classA.get(idx);
+                writeSVarint(coordsOut, c.plane - prevP);
+                writeSVarint(coordsOut, c.v - prevV);
+                writeSVarint(coordsOut, c.u - prevU);
+                prevP = c.plane;
+                prevV = c.v;
+                prevU = c.u;
+
+                aoBuf[idx] = (byte) c.aoByte;
+                lightBuf[idx] = (byte) c.lightByte;
+                int flags = (c.uvId & 0x07) | ((c.diagFlip & 0x01) << 3);
+                if (c.colorIdx != 0) {
+                    flags |= 0x10;
+                    tintOut.write(c.colorIdx & 0xFF);
+                }
+                flagsBuf[idx] = (byte) flags;
+                idx++;
+            }
+        }
+
+        byte[] coordsBytes = coordsOut.toByteArray();
+        write4byteValue(coordsBytes.length);
+        out.write(coordsBytes);
+        out.write(aoBuf);
+        out.write(lightBuf);
+        out.write(flagsBuf);
+        byte[] tintBytes = tintOut.toByteArray();
+        write4byteValue(tintBytes.length);
+        out.write(tintBytes);
+
+        // --- Escape stream (L1 4-vertex implicit quads, sorted/grouped by materialIndex) ---
+        if (escCount == 0) {
+            write4byteValue(0);
+            write4byteValue(0);
+            return;
+        }
+
+        // Preserve existing order within materialIndex (ArrayTileModel is already sorted by material)
+        List<int[]> escGroups = new ArrayList<>();
+        int lastMat = quads.materialIndex[escapeIdx[0]];
+        int gs = 0;
+        for (int i = 1; i < escCount; i++) {
+            int m = quads.materialIndex[escapeIdx[i]];
+            if (m != lastMat) {
+                escGroups.add(new int[] { lastMat, i - gs });
+                gs = i;
+                lastMat = m;
+            }
+        }
+        escGroups.add(new int[] { lastMat, escCount - gs });
+
+        write4byteValue(escCount);
+        write4byteValue(escGroups.size());
+        byte[] egh = new byte[escGroups.size() * 8];
+        for (int i = 0; i < escGroups.size(); i++) {
+            int[] g = escGroups.get(i);
+            putIntLE(egh, i * 8, g[0]);
+            putIntLE(egh, i * 8 + 4, g[1]);
+        }
+        out.write(egh);
+
+        // Escape SoA attributes
+        byte[] ePos = new byte[escCount * 48];
+        byte[] eNrm = new byte[escCount * 12];
+        byte[] eCol = new byte[escCount * 12];
+        byte[] eUv  = new byte[escCount * 32];
+        byte[] eAo  = new byte[escCount * 4];
+        byte[] eBl  = new byte[escCount * 4];
+        byte[] eSl  = new byte[escCount * 4];
+
+        for (int i = 0; i < escCount; i++) {
+            int q = escapeIdx[i];
+            int qp = q * 12;
+            int ep = i * 48;
+            for (int k = 0; k < 12; k++) {
+                putIntLE(ePos, ep + k * 4, Float.floatToIntBits(quads.position[qp + k]));
+            }
+            int qu = q * 8;
+            int eu = i * 32;
+            for (int k = 0; k < 8; k++) {
+                putIntLE(eUv, eu + k * 4, Float.floatToIntBits(quads.uv[qu + k]));
+            }
+            int qn = q * 3, en = i * 12;
+            byte nx = quads.normal[qn], ny = quads.normal[qn + 1], nz = quads.normal[qn + 2];
+            byte cr = quads.color[qn], cg = quads.color[qn + 1], cb = quads.color[qn + 2];
+            for (int v = 0; v < 4; v++) {
+                eNrm[en + v * 3]     = nx;
+                eNrm[en + v * 3 + 1] = ny;
+                eNrm[en + v * 3 + 2] = nz;
+                eCol[en + v * 3]     = cr;
+                eCol[en + v * 3 + 1] = cg;
+                eCol[en + v * 3 + 2] = cb;
+            }
+            int qa = q * 4, ea = i * 4;
+            System.arraycopy(quads.ao, qa, eAo, ea, 4);
+            byte blv = quads.blocklight[q];
+            byte slv = quads.sunlight[q];
+            eBl[ea] = blv; eBl[ea + 1] = blv; eBl[ea + 2] = blv; eBl[ea + 3] = blv;
+            eSl[ea] = slv; eSl[ea + 1] = slv; eSl[ea + 2] = slv; eSl[ea + 3] = slv;
+        }
+
+        out.write(ePos);
+        out.write(eNrm);
+        out.write(eCol);
+        out.write(eUv);
+        out.write(eAo);
+        out.write(eBl);
+        out.write(eSl);
     }
 
     @Override
@@ -90,20 +306,201 @@ public class PRBMWriter implements Closeable {
         out.close();
     }
 
-    /**
-     * Compact intermediate representation holding 4 vertices per emitted quad.
-     * Solo triangles are emitted as degenerate quads (A0, A1, A2, A2).
-     */
+    private static final class ClassAQuad {
+        final int dir;
+        final int mat;
+        final int plane;
+        final int u;
+        final int v;
+        final int aoByte;
+        final int lightByte;
+        final int uvId;
+        final int diagFlip;
+        final int colorIdx;
+
+        ClassAQuad(int dir, int mat, int plane, int u, int v,
+                   int aoByte, int lightByte, int uvId, int diagFlip, int colorIdx) {
+            this.dir = dir;
+            this.mat = mat;
+            this.plane = plane;
+            this.u = u;
+            this.v = v;
+            this.aoByte = aoByte;
+            this.lightByte = lightByte;
+            this.uvId = uvId;
+            this.diagFlip = diagFlip;
+            this.colorIdx = colorIdx;
+        }
+    }
+
+    private static ClassAQuad tryClassifyClassA(QuadData quads, int q,
+                                                List<Integer> palette, Map<Integer, Integer> paletteMap) {
+        // Must be a non-degenerate quad
+        int qp = q * 12;
+        if (quads.position[qp + 6] == quads.position[qp + 9] &&
+            quads.position[qp + 7] == quads.position[qp + 10] &&
+            quads.position[qp + 8] == quads.position[qp + 11]) {
+            return null;
+        }
+
+        // Preserve any extended sunlight flags (e.g. bit 4 randomOffset) in Escape stream
+        int sl = quads.sunlight[q] & 0xFF;
+        int bl = quads.blocklight[q] & 0xFF;
+        if (sl > 15 || bl > 15) return null;
+
+        // Exact axis-aligned normal?
+        int qn = q * 3;
+        byte nx = quads.normal[qn], ny = quads.normal[qn + 1], nz = quads.normal[qn + 2];
+        int dir = matchAxisDir(nx, ny, nz);
+        if (dir < 0) return null;
+
+        int ac = AXIS_MAP[dir][0];
+        int au = AXIS_MAP[dir][1];
+        int av = AXIS_MAP[dir][2];
+
+        float p0 = quads.position[qp + ac];
+        float uMin = Float.POSITIVE_INFINITY, uMax = Float.NEGATIVE_INFINITY;
+        float vMin = Float.POSITIVE_INFINITY, vMax = Float.NEGATIVE_INFINITY;
+        for (int k = 0; k < 4; k++) {
+            float cp = quads.position[qp + k * 3 + ac];
+            float cu = quads.position[qp + k * 3 + au];
+            float cv = quads.position[qp + k * 3 + av];
+            if (Math.abs(cp - p0) > 1e-4f) return null;
+            if (cu < uMin) uMin = cu;
+            if (cu > uMax) uMax = cu;
+            if (cv < vMin) vMin = cv;
+            if (cv > vMax) vMax = cv;
+        }
+        if (!isIntGrid(p0) || !isIntGrid(uMin) || !isIntGrid(vMin)) return null;
+        if (Math.abs((uMax - uMin) - 1.0f) > 1e-4f || Math.abs((vMax - vMin) - 1.0f) > 1e-4f) return null;
+
+        int plane = Math.round(p0);
+        int u0 = Math.round(uMin);
+        int v0 = Math.round(vMin);
+
+        // Check that vertex 0..3 matches either base CCW corner order (diagFlip=0)
+        // or cyclic-shifted corner order (diagFlip=1), and verify exact 2-bit AO levels + {0,1} UVs.
+        int[][] baseCorners = DIR_CORNERS[dir];
+        int diagFlip = -1;
+        int startShift = -1;
+
+        int du0 = Math.round(quads.position[qp + au] - uMin);
+        int dv0 = Math.round(quads.position[qp + av] - vMin);
+        for (int s = 0; s < 4; s++) {
+            if (baseCorners[s][0] == du0 && baseCorners[s][1] == dv0) {
+                startShift = s;
+                break;
+            }
+        }
+        if (startShift < 0) return null;
+
+        // Verify exact cyclic corner sequence matches DIR_CORNERS[dir] shifted by startShift
+        for (int k = 0; k < 4; k++) {
+            int expectedU = baseCorners[(startShift + k) & 3][0];
+            int expectedV = baseCorners[(startShift + k) & 3][1];
+            float actualU = quads.position[qp + k * 3 + au] - uMin;
+            float actualV = quads.position[qp + k * 3 + av] - vMin;
+            if (Math.abs(actualU - expectedU) > 1e-4f || Math.abs(actualV - expectedV) > 1e-4f) {
+                return null;
+            }
+        }
+        // Encode startShift (0..3) in 2 bits? Wait: we only need diagFlip (0/1) if we reconstruct
+        // shifted by 1 for diagFlip=1, OR store 2-bit startShift! Let's encode startShift directly:
+        // Actually in a unit quad, shift 0 and 2 share diagonal (0,2); shift 1 and 3 share (1,3).
+        // Checking whether vertex 0 starts at baseCorners[0] vs [1] vs [2] vs [3]:
+        // Using exact startShift preserves original triangle split AND vertex order bit-for-bit!
+        // For compact flags byte: bits 0..2 = uvId (0..7), bit 3 = diagFlip (startShift & 1), bit 4 = hasTint.
+        // We emit corners starting at shift 0 (diagFlip=0) or shift 1 (diagFlip=1), remapping AO & UV accordingly!
+        diagFlip = startShift & 1;
+        int emitOffset = (startShift - diagFlip) & 3; // 0 or 2
+
+        int qa = q * 4;
+        int qu = q * 8;
+        int[] mappedUv = new int[8];
+        int aoByte = 0;
+        for (int m = 0; m < 4; m++) {
+            int srcK = (m + (4 - emitOffset)) & 3;
+            int aoVal = quads.ao[qa + srcK] & 0xFF;
+            int ao2 = aoTo2Bits(aoVal);
+            if (ao2 < 0) return null;
+            aoByte |= (ao2 << (m * 2));
+
+            float fu = quads.uv[qu + srcK * 2];
+            float fv = quads.uv[qu + srcK * 2 + 1];
+            if (!isIntGrid(fu) || !isIntGrid(fv)) return null;
+            int iu = Math.round(fu), iv = Math.round(fv);
+            if ((iu != 0 && iu != 1) || (iv != 0 && iv != 1)) return null;
+            mappedUv[m * 2] = iu;
+            mappedUv[m * 2 + 1] = iv;
+        }
+
+        int uvId = matchUvMap8(mappedUv);
+        if (uvId < 0) return null;
+
+        int rgb = ((quads.color[qn] & 0xFF) << 16) |
+                  ((quads.color[qn + 1] & 0xFF) << 8) |
+                  (quads.color[qn + 2] & 0xFF);
+        Integer cidx = paletteMap.get(rgb);
+        if (cidx == null) {
+            if (palette.size() >= 256) return null; // keep 1-byte palette index exact
+            cidx = palette.size();
+            palette.add(rgb);
+            paletteMap.put(rgb, cidx);
+        }
+
+        int lightByte = ((sl & 0x0F) << 4) | (bl & 0x0F);
+        return new ClassAQuad(dir, quads.materialIndex[q], plane, u0, v0, aoByte, lightByte, uvId, diagFlip, cidx);
+    }
+
+    private static int matchAxisDir(byte nx, byte ny, byte nz) {
+        if (nx == 127 && ny == 0 && nz == 0) return 0;
+        if (nx == -127 && ny == 0 && nz == 0) return 1;
+        if (nx == 0 && ny == 127 && nz == 0) return 2;
+        if (nx == 0 && ny == -127 && nz == 0) return 3;
+        if (nx == 0 && ny == 0 && nz == 127) return 4;
+        if (nx == 0 && ny == 0 && nz == -127) return 5;
+        return -1;
+    }
+
+    private static boolean isIntGrid(float v) {
+        return Math.abs(v - Math.round(v)) <= 1e-4f;
+    }
+
+    private static int aoTo2Bits(int ao) {
+        return switch (ao) {
+            case 63 -> 0;
+            case 127 -> 1;
+            case 191 -> 2;
+            case 255 -> 3;
+            default -> -1;
+        };
+    }
+
+    private static int matchUvMap8(int[] uv8) {
+        for (int id = 0; id < 8; id++) {
+            int[][] m = UV_MAPS_8[id];
+            if (m[0][0] == uv8[0] && m[0][1] == uv8[1] &&
+                m[1][0] == uv8[2] && m[1][1] == uv8[3] &&
+                m[2][0] == uv8[4] && m[2][1] == uv8[5] &&
+                m[3][0] == uv8[6] && m[3][1] == uv8[7]) {
+                return id;
+            }
+        }
+        return -1;
+    }
+
+    // --- L1 quad pairing (shared by both Class A classification and Escape stream) ---
+
     private static final class QuadData {
         final int quadCount;
-        final float[] position;      // quadCount * 12 (4 verts * xyz)
-        final byte[] normal;         // quadCount * 3  (normalized signed byte xyz per quad)
-        final byte[] color;          // quadCount * 3  (normalized unsigned byte rgb per quad)
-        final float[] uv;            // quadCount * 8  (4 verts * uv)
-        final byte[] ao;             // quadCount * 4  (normalized unsigned byte per vert)
-        final byte[] blocklight;     // quadCount      (signed byte per quad)
-        final byte[] sunlight;       // quadCount      (signed byte per quad)
-        final int[] materialIndex;   // quadCount      (material per quad)
+        final float[] position;
+        final byte[] normal;
+        final byte[] color;
+        final float[] uv;
+        final byte[] ao;
+        final byte[] blocklight;
+        final byte[] sunlight;
+        final int[] materialIndex;
 
         QuadData(int quadCount, float[] position, byte[] normal, byte[] color,
                  float[] uv, byte[] ao, byte[] blocklight, byte[] sunlight, int[] materialIndex) {
@@ -129,7 +526,6 @@ public class PRBMWriter implements Closeable {
         byte[] sl = model.sunlight;
         int[] mat = model.materialIndex;
 
-        // Upper bound: every face becomes a quad (solo fallback)
         float[] qPos = new float[faceCount * 12];
         byte[] qNrm = new byte[faceCount * 3];
         byte[] qCol = new byte[faceCount * 3];
@@ -180,7 +576,6 @@ public class PRBMWriter implements Closeable {
                 }
             }
 
-            // Copy face-constant attributes from t
             int ci = t * ArrayTileModel.FI_COLOR;
             int qn = q * 3;
             qNrm[qn]     = (byte) (nA.x * 0x80 - 0.5);
@@ -204,7 +599,6 @@ public class PRBMWriter implements Closeable {
                 copyVertex(tB * 3 + pairedV3, pos, uv, ao, qp + 9, qu + 6, qa + 3, qPos, qUv, qAo);
                 t += 2;
             } else {
-                // Fallback: degenerate quad (A0, A1, A2, A2) -> (0,1,2)=(A0,A1,A2), (0,2,3)=(A0,A2,A2)
                 copyVertex(t * 3,     pos, uv, ao, qp,     qu,     qa,     qPos, qUv, qAo);
                 copyVertex(t * 3 + 1, pos, uv, ao, qp + 3, qu + 2, qa + 1, qPos, qUv, qAo);
                 copyVertex(t * 3 + 2, pos, uv, ao, qp + 6, qu + 4, qa + 2, qPos, qUv, qAo);
@@ -226,12 +620,6 @@ public class PRBMWriter implements Closeable {
         return col[ca] == col[cb] && col[ca + 1] == col[cb + 1] && col[ca + 2] == col[cb + 2];
     }
 
-    /**
-     * Find a winding-preserving shared opposite-directed edge between triangles t1 and t2.
-     * Returns {tA, tB, v0, v1, v2, v3} such that:
-     *   (tA.v0, tA.v1, tA.v2) is a cyclic shift of tA
-     *   (tA.v0, tA.v2, tB.v3) is a cyclic shift of tB (because tA.v0==tB.j and tA.v2==tB.(j+1)%3)
-     */
     private static int[] findQuadPairing(int t1, int t2, float[] pos, float[] uv, float[] ao) {
         int[] r = tryPairOrder(t1, t2, pos, uv, ao);
         if (r != null) return r;
@@ -278,188 +666,20 @@ public class PRBMWriter implements Closeable {
         qAo[da]     = (byte) (int) (ao[srcV] * 0xFF);
     }
 
-    private void writePositionArray(QuadData quads) throws IOException {
-        writeString("position");
-        out.write(
-                ATTRIBUTE_TYPE_FLOAT |
-                ATTRIBUTE_NOT_NORMALIZED |
-                ATTRIBUTE_CARDINALITY_3D_VEC |
-                ATTRIBUTE_ENCODING_SIGNED_32BIT_FLOAT
-        );
-        writePadding();
-
-        float[] position = quads.position;
-        int len = quads.quadCount * 12;
-        byte[] buf = new byte[len * 4];
-        for (int i = 0; i < len; i++) {
-            int bits = Float.floatToIntBits(position[i]);
-            int o = i * 4;
-            buf[o]     = (byte) (bits & 0xFF);
-            buf[o + 1] = (byte) ((bits >> 8) & 0xFF);
-            buf[o + 2] = (byte) ((bits >> 16) & 0xFF);
-            buf[o + 3] = (byte) ((bits >> 24) & 0xFF);
+    private static void writeSVarint(ByteArrayOutputStream dst, int n) {
+        int z = (n << 1) ^ (n >> 31);
+        while ((z & ~0x7F) != 0) {
+            dst.write((z & 0x7F) | 0x80);
+            z >>>= 7;
         }
-        out.write(buf);
+        dst.write(z);
     }
 
-    private void writeNormalArray(QuadData quads) throws IOException {
-        writeString("normal");
-        out.write(
-                ATTRIBUTE_TYPE_FLOAT |
-                ATTRIBUTE_NORMALIZED |
-                ATTRIBUTE_CARDINALITY_3D_VEC |
-                ATTRIBUTE_ENCODING_SIGNED_8BIT_INT
-        );
-        writePadding();
-
-        byte[] normal = quads.normal;
-        byte[] buf = new byte[quads.quadCount * 12];
-        for (int q = 0; q < quads.quadCount; q++) {
-            int s = q * 3, d = q * 12;
-            byte nx = normal[s], ny = normal[s + 1], nz = normal[s + 2];
-            for (int v = 0; v < 4; v++) {
-                buf[d++] = nx;
-                buf[d++] = ny;
-                buf[d++] = nz;
-            }
-        }
-        out.write(buf);
-    }
-
-    private void writeColorArray(QuadData quads) throws IOException {
-        writeString("color");
-        out.write(
-                ATTRIBUTE_TYPE_FLOAT |
-                ATTRIBUTE_NORMALIZED |
-                ATTRIBUTE_CARDINALITY_3D_VEC |
-                ATTRIBUTE_ENCODING_UNSIGNED_8BIT_INT
-        );
-        writePadding();
-
-        byte[] color = quads.color;
-        byte[] buf = new byte[quads.quadCount * 12];
-        for (int q = 0; q < quads.quadCount; q++) {
-            int s = q * 3, d = q * 12;
-            byte r = color[s], g = color[s + 1], b = color[s + 2];
-            for (int v = 0; v < 4; v++) {
-                buf[d++] = r;
-                buf[d++] = g;
-                buf[d++] = b;
-            }
-        }
-        out.write(buf);
-    }
-
-    private void writeUvArray(QuadData quads) throws IOException {
-        writeString("uv");
-        out.write(
-                ATTRIBUTE_TYPE_FLOAT |
-                ATTRIBUTE_NOT_NORMALIZED |
-                ATTRIBUTE_CARDINALITY_2D_VEC |
-                ATTRIBUTE_ENCODING_SIGNED_32BIT_FLOAT
-        );
-        writePadding();
-
-        float[] uv = quads.uv;
-        int len = quads.quadCount * 8;
-        byte[] buf = new byte[len * 4];
-        for (int i = 0; i < len; i++) {
-            int bits = Float.floatToIntBits(uv[i]);
-            int o = i * 4;
-            buf[o]     = (byte) (bits & 0xFF);
-            buf[o + 1] = (byte) ((bits >> 8) & 0xFF);
-            buf[o + 2] = (byte) ((bits >> 16) & 0xFF);
-            buf[o + 3] = (byte) ((bits >> 24) & 0xFF);
-        }
-        out.write(buf);
-    }
-
-    private void writeAoArray(QuadData quads) throws IOException {
-        writeString("ao");
-        out.write(
-                ATTRIBUTE_TYPE_FLOAT |
-                ATTRIBUTE_NORMALIZED |
-                ATTRIBUTE_CARDINALITY_SCALAR |
-                ATTRIBUTE_ENCODING_UNSIGNED_8BIT_INT
-        );
-        writePadding();
-        out.write(quads.ao, 0, quads.quadCount * 4);
-    }
-
-    private void writeBlocklightArray(QuadData quads) throws IOException {
-        writeString("blocklight");
-        out.write(
-                ATTRIBUTE_TYPE_FLOAT |
-                ATTRIBUTE_NOT_NORMALIZED |
-                ATTRIBUTE_CARDINALITY_SCALAR |
-                ATTRIBUTE_ENCODING_SIGNED_8BIT_INT
-        );
-        writePadding();
-
-        byte[] bl = quads.blocklight;
-        byte[] buf = new byte[quads.quadCount * 4];
-        for (int q = 0; q < quads.quadCount; q++) {
-            byte v = bl[q];
-            int d = q * 4;
-            buf[d] = v; buf[d + 1] = v; buf[d + 2] = v; buf[d + 3] = v;
-        }
-        out.write(buf);
-    }
-
-    private void writeSunlightArray(QuadData quads) throws IOException {
-        writeString("sunlight");
-        out.write(
-                ATTRIBUTE_TYPE_FLOAT |
-                ATTRIBUTE_NOT_NORMALIZED |
-                ATTRIBUTE_CARDINALITY_SCALAR |
-                ATTRIBUTE_ENCODING_SIGNED_8BIT_INT
-        );
-        writePadding();
-
-        byte[] sl = quads.sunlight;
-        byte[] buf = new byte[quads.quadCount * 4];
-        for (int q = 0; q < quads.quadCount; q++) {
-            byte v = sl[q];
-            int d = q * 4;
-            buf[d] = v; buf[d + 1] = v; buf[d + 2] = v; buf[d + 3] = v;
-        }
-        out.write(buf);
-    }
-
-    private void writeMaterialGroups(QuadData quads) throws IOException {
-        writePadding();
-
-        if (quads.quadCount > 0) {
-            int[] materialIndex = quads.materialIndex;
-            int lastMaterial = materialIndex[0],
-                material = lastMaterial,
-                groupStart = 0;
-
-            write4byteValue(material);
-            write4byteValue(0);
-
-            for (int q = 1; q < quads.quadCount; q++) {
-                material = materialIndex[q];
-                if (material != lastMaterial) {
-                    write4byteValue((q - groupStart) * 6);
-                    groupStart = q;
-                    write4byteValue(material);
-                    write4byteValue(groupStart * 6);
-                }
-                lastMaterial = material;
-            }
-
-            write4byteValue((quads.quadCount - groupStart) * 6);
-        }
-
-        write4byteValue(-1);
-    }
-
-    private void writePadding() throws IOException {
-        int paddingBytes = (int) (-out.getCount() & 0x3);
-        for (int i = 0; i < paddingBytes; i++) {
-            out.write(0);
-        }
+    private static void putIntLE(byte[] buf, int o, int v) {
+        buf[o]     = (byte) (v & 0xFF);
+        buf[o + 1] = (byte) ((v >> 8) & 0xFF);
+        buf[o + 2] = (byte) ((v >> 16) & 0xFF);
+        buf[o + 3] = (byte) ((v >> 24) & 0xFF);
     }
 
     private void write2byteValue(int value) throws IOException {
@@ -480,25 +700,6 @@ public class PRBMWriter implements Closeable {
         out.write((value >> 8) & 0xFF);
         out.write((value >> 16) & 0xFF);
         out.write((value >> 24) & 0xFF);
-    }
-
-    private void writeFloat(float value) throws IOException {
-        write4byteValue(Float.floatToIntBits(value));
-    }
-
-    private void writeNormalizedSignedByteValue(float value) throws IOException {
-        byte normalized = (byte) (value * 0x80 - 0.5);
-        out.write(normalized & 0xFF);
-    }
-
-    private void writeNormalizedUnsignedByteValue(float value) throws IOException {
-        int normalized = (int) (value * 0xFF);
-        out.write(normalized & 0xFF);
-    }
-
-    private void writeString(String value) throws IOException {
-        out.write(value.getBytes(StandardCharsets.US_ASCII));
-        out.write(0);
     }
 
     private static void calculateSurfaceNormal(

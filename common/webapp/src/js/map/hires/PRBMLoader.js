@@ -312,6 +312,11 @@ export class PRBMLoader {
     }
 
     parse ( arrayBuffer, offset ) {
+        const startOffset = offset || 0;
+        const version = new Uint8Array( arrayBuffer, startOffset, 1 )[ 0 ];
+        if ( version === 3 ) {
+            return decodePrbmV3( arrayBuffer, startOffset );
+        }
         let data = decodePrwm( arrayBuffer, offset ),
             attributesKey = Object.keys( data.attributes ),
             bufferGeometry = new BufferGeometry(),
@@ -346,4 +351,222 @@ export class PRBMLoader {
         return isBigEndianPlatform();
     }
 
+}
+const V3_AXIS_MAP = [
+    [0, 2, 1], // +X
+    [0, 2, 1], // -X
+    [1, 0, 2], // +Y
+    [1, 0, 2], // -Y
+    [2, 0, 1], // +Z
+    [2, 0, 1], // -Z
+];
+
+const V3_DIR_NORMALS = [
+    [127, 0, 0],
+    [-127, 0, 0],
+    [0, 127, 0],
+    [0, -127, 0],
+    [0, 0, 127],
+    [0, 0, -127],
+];
+
+const V3_DIR_CORNERS = [
+    [[0, 0], [0, 1], [1, 1], [1, 0]],
+    [[0, 0], [1, 0], [1, 1], [0, 1]],
+    [[0, 0], [0, 1], [1, 1], [1, 0]],
+    [[0, 0], [1, 0], [1, 1], [0, 1]],
+    [[0, 0], [1, 0], [1, 1], [0, 1]],
+    [[0, 0], [0, 1], [1, 1], [1, 0]],
+];
+
+const V3_UV_MAPS_8 = [
+    [[0, 0], [0, 1], [1, 1], [1, 0]],
+    [[0, 1], [1, 1], [1, 0], [0, 0]],
+    [[1, 1], [1, 0], [0, 0], [0, 1]],
+    [[1, 0], [0, 0], [0, 1], [1, 1]],
+    [[0, 0], [1, 0], [1, 1], [0, 1]],
+    [[1, 0], [1, 1], [0, 1], [0, 0]],
+    [[1, 1], [0, 1], [0, 0], [1, 0]],
+    [[0, 1], [0, 0], [1, 0], [1, 1]],
+];
+
+const V3_AO_LEVELS = [63, 127, 191, 255];
+
+function decodePrbmV3( buffer, offset ) {
+    const u8 = new Uint8Array( buffer, offset );
+    const dv = new DataView( buffer, offset );
+    let p = 0;
+    const version = u8[ p ++ ]; // 3
+    p ++; // HEADER_BITS
+    const totalVerts = u8[ p ] | ( u8[ p + 1 ] << 8 ) | ( u8[ p + 2 ] << 16 );
+    p += 3;
+    p += 3; // indicesNumber (0)
+    const caGroupCount = dv.getUint32( p, true ); p += 4;
+    const caCount = dv.getUint32( p, true ); p += 4;
+
+    // Color palette
+    const palCount = dv.getUint16( p, true ); p += 2;
+    const palR = new Uint8Array( palCount );
+    const palG = new Uint8Array( palCount );
+    const palB = new Uint8Array( palCount );
+    palR[ 0 ] = 255; palG[ 0 ] = 255; palB[ 0 ] = 255;
+    for ( let i = 1; i < palCount; i ++ ) {
+        palR[ i ] = u8[ p ++ ];
+        palG[ i ] = u8[ p ++ ];
+        palB[ i ] = u8[ p ++ ];
+    }
+
+    // Class A group headers
+    const caGroups = new Array( caGroupCount );
+    for ( let i = 0; i < caGroupCount; i ++ ) {
+        const dir = u8[ p ++ ];
+        const mat = dv.getInt32( p, true ); p += 4;
+        const count = dv.getUint32( p, true ); p += 4;
+        caGroups[ i ] = { dir, mat, count };
+    }
+
+    // Class A SoA streams
+    const coordsLen = dv.getUint32( p, true ); p += 4;
+    const coordsStart = p; p += coordsLen;
+    const aoArr = u8.subarray( p, p + caCount ); p += caCount;
+    const lightArr = u8.subarray( p, p + caCount ); p += caCount;
+    const flagsArr = u8.subarray( p, p + caCount ); p += caCount;
+    const tintLen = dv.getUint32( p, true ); p += 4;
+    const tintArr = u8.subarray( p, p + tintLen ); p += tintLen;
+
+    // Escape headers
+    const escCount = dv.getUint32( p, true ); p += 4;
+    const escGroupCount = dv.getUint32( p, true ); p += 4;
+    const escGroups = new Array( escGroupCount );
+    for ( let i = 0; i < escGroupCount; i ++ ) {
+        const mat = dv.getInt32( p, true ); p += 4;
+        const count = dv.getUint32( p, true ); p += 4;
+        escGroups[ i ] = { mat, count };
+    }
+
+    const totalQuads = caCount + escCount;
+    const vertCount = totalQuads * 4;
+    const posOut = new Float32Array( vertCount * 3 );
+    const nrmOut = new Int8Array( vertCount * 3 );
+    const colOut = new Uint8Array( vertCount * 3 );
+    const uvOut  = new Float32Array( vertCount * 2 );
+    const aoOut  = new Uint8Array( vertCount );
+    const blOut  = new Int8Array( vertCount );
+    const slOut  = new Int8Array( vertCount );
+
+    const groups = [];
+    let outQ = 0;
+    let cp = coordsStart;
+    let tp = 0;
+    let caIdx = 0;
+
+    function readSVarint() {
+        let z = 0, shift = 0;
+        while ( true ) {
+            const b = u8[ cp ++ ];
+            z |= ( b & 0x7F ) << shift;
+            if ( ( b & 0x80 ) === 0 ) break;
+            shift += 7;
+        }
+        return ( z >>> 1 ) ^ -( z & 1 );
+    }
+
+    for ( let g = 0; g < caGroupCount; g ++ ) {
+        const { dir, mat, count } = caGroups[ g ];
+        const axes = V3_AXIS_MAP[ dir ];
+        const ac = axes[ 0 ], au = axes[ 1 ], av = axes[ 2 ];
+        const nrm = V3_DIR_NORMALS[ dir ];
+        const baseCorners = V3_DIR_CORNERS[ dir ];
+        groups.push({ materialIndex: mat, start: outQ * 6, count: count * 6 });
+
+        let plane = 0, vv = 0, uu = 0;
+        for ( let k = 0; k < count; k ++ ) {
+            plane += readSVarint();
+            vv += readSVarint();
+            uu += readSVarint();
+
+            const aoB = aoArr[ caIdx ];
+            const lightB = lightArr[ caIdx ];
+            const flags = flagsArr[ caIdx ];
+            caIdx ++;
+
+            const uvId = flags & 0x07;
+            const diagFlip = ( flags >> 3 ) & 0x01;
+            const hasTint = ( flags >> 4 ) & 0x01;
+            const cidx = hasTint ? tintArr[ tp ++ ] : 0;
+            const r = palR[ cidx ], gg = palG[ cidx ], b = palB[ cidx ];
+            const sl = ( lightB >> 4 ) & 0x0F;
+            const bl = lightB & 0x0F;
+            const uvm = V3_UV_MAPS_8[ uvId ];
+
+            const baseV = outQ * 4;
+            for ( let m = 0; m < 4; m ++ ) {
+                const vi = baseV + m;
+                const corner = baseCorners[ ( m + diagFlip ) & 3 ];
+                const po = vi * 3;
+                posOut[ po + ac ] = plane;
+                posOut[ po + au ] = uu + corner[ 0 ];
+                posOut[ po + av ] = vv + corner[ 1 ];
+                nrmOut[ po ]     = nrm[ 0 ];
+                nrmOut[ po + 1 ] = nrm[ 1 ];
+                nrmOut[ po + 2 ] = nrm[ 2 ];
+                colOut[ po ]     = r;
+                colOut[ po + 1 ] = gg;
+                colOut[ po + 2 ] = b;
+                const uo = vi * 2;
+                uvOut[ uo ]     = uvm[ m ][ 0 ];
+                uvOut[ uo + 1 ] = uvm[ m ][ 1 ];
+                aoOut[ vi ] = V3_AO_LEVELS[ ( aoB >> ( m * 2 ) ) & 0x03 ];
+                blOut[ vi ] = bl;
+                slOut[ vi ] = sl;
+            }
+            outQ ++;
+        }
+    }
+
+    // Copy Escape stream directly into remaining vertices
+    if ( escCount > 0 ) {
+        for ( let g = 0; g < escGroupCount; g ++ ) {
+            const { mat, count } = escGroups[ g ];
+            groups.push({ materialIndex: mat, start: outQ * 6, count: count * 6 });
+            outQ += count;
+        }
+        const dstBaseV = caCount * 4;
+        const ePosLen = escCount * 12;
+        const eNrmLen = escCount * 12;
+        const eColLen = escCount * 12;
+        const eUvLen  = escCount * 8;
+        const eAoLen  = escCount * 4;
+        const eBlLen  = escCount * 4;
+        const eSlLen  = escCount * 4;
+
+        posOut.set( new Float32Array( buffer.slice( offset + p, offset + p + ePosLen * 4 ) ), dstBaseV * 3 ); p += ePosLen * 4;
+        nrmOut.set( new Int8Array( buffer, offset + p, eNrmLen ), dstBaseV * 3 ); p += eNrmLen;
+        colOut.set( new Uint8Array( buffer, offset + p, eColLen ), dstBaseV * 3 ); p += eColLen;
+        uvOut.set( new Float32Array( buffer.slice( offset + p, offset + p + eUvLen * 4 ) ), dstBaseV * 2 ); p += eUvLen * 4;
+        aoOut.set( new Uint8Array( buffer, offset + p, eAoLen ), dstBaseV ); p += eAoLen;
+        blOut.set( new Int8Array( buffer, offset + p, eBlLen ), dstBaseV ); p += eBlLen;
+        slOut.set( new Int8Array( buffer, offset + p, eSlLen ), dstBaseV ); p += eSlLen;
+    }
+
+    const geometry = new BufferGeometry();
+    const attrs = [
+        ['position',   posOut, 3, false],
+        ['normal',     nrmOut, 3, true],
+        ['color',      colOut, 3, true],
+        ['uv',         uvOut,  2, false],
+        ['ao',         aoOut,  1, true],
+        ['blocklight', blOut,  1, false],
+        ['sunlight',   slOut,  1, false],
+    ];
+    for ( const [name, arr, card, norm] of attrs ) {
+        const ba = new BufferAttribute( arr, card, norm );
+        ba.gpuType = FloatType;
+        geometry.setAttribute( name, ba );
+    }
+    if ( totalQuads > 0 ) {
+        geometry.setIndex( new BufferAttribute( getImplicitQuadIndices( totalQuads, vertCount > 65535 ), 1 ) );
+    }
+    geometry.groups = groups;
+    return geometry;
 }
