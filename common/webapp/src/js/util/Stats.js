@@ -55,6 +55,55 @@ let Stats = function () {
 
     }
 
+    // Network wire-transfer panel (true transferSize bytes; right-click to reset)
+    let netPanel = addPanel( new Stats.Panel( 'KB/s', '#fc0', '#220' ) );
+    let netTotalBytes = 0;
+    let netDeltaBytes = 0;
+    let netMaxKbps = 0;
+    let netResetTime = 0;
+    let netSeen = new Set();
+
+    function formatNetTotal( bytes ) {
+        if ( bytes >= 1048576 ) return ( bytes / 1048576 ).toFixed( 1 ) + ' MB';
+        return Math.round( bytes / 1024 ) + ' KB';
+    }
+
+    function updateNetLabel( kbps ) {
+        let label = Math.round( kbps ) + ' KB/s (' + formatNetTotal( netTotalBytes ) + ')';
+        netPanel.update( kbps, Math.max( 256, netMaxKbps ), label );
+    }
+
+    netPanel.dom.title = 'Click: next panel | Right-click: reset network counter';
+    netPanel.dom.addEventListener( 'contextmenu', function ( event ) {
+        event.preventDefault();
+        netResetTime = ( performance || Date ).now();
+        netTotalBytes = 0;
+        netDeltaBytes = 0;
+        netMaxKbps = 0;
+        netSeen.clear();
+        updateNetLabel( 0 );
+    }, false );
+
+    if ( typeof PerformanceObserver !== 'undefined' ) {
+        try {
+            let netObserver = new PerformanceObserver( function ( list ) {
+                let entries = list.getEntries();
+                for ( let i = 0; i < entries.length; i ++ ) {
+                    let entry = entries[ i ];
+                    if ( entry.startTime < netResetTime ) continue;
+                    let key = entry.name + '|' + entry.startTime;
+                    if ( netSeen.has( key ) ) continue;
+                    netSeen.add( key );
+                    let bytes = entry.transferSize || 0;
+                    if ( bytes <= 0 ) continue;
+                    netTotalBytes += bytes;
+                    netDeltaBytes += bytes;
+                }
+            } );
+            netObserver.observe( { type: 'resource', buffered: true } );
+        } catch ( ignore ) {}
+    }
+
     showPanel( 0 );
 
     return {
@@ -84,7 +133,13 @@ let Stats = function () {
 
             if ( time >= prevTime + 1000 ) {
 
-                fpsPanel.update( ( frames * 1000 ) / ( time - prevTime ), 100 );
+                let dt = time - prevTime;
+                fpsPanel.update( ( frames * 1000 ) / dt, 100 );
+
+                let kbps = ( netDeltaBytes * 1000 ) / ( dt * 1024 );
+                if ( kbps > netMaxKbps ) netMaxKbps = kbps;
+                updateNetLabel( kbps );
+                netDeltaBytes = 0;
 
                 prevTime = time;
                 frames = 0;
@@ -152,7 +207,7 @@ Stats.Panel = function ( name, fg, bg ) {
 
         dom: canvas,
 
-        update: function ( value, maxValue ) {
+        update: function ( value, maxValue, customLabel ) {
 
             min = Math.min( min, value );
             max = Math.max( max, value );
@@ -161,7 +216,8 @@ Stats.Panel = function ( name, fg, bg ) {
             context.globalAlpha = 1;
             context.fillRect( 0, 0, WIDTH, GRAPH_Y );
             context.fillStyle = fg;
-            context.fillText( round( value ) + ' ' + name + ' (' + round( min ) + '-' + round( max ) + ')', TEXT_X, TEXT_Y );
+            let text = customLabel !== undefined ? customLabel : ( round( value ) + ' ' + name + ' (' + round( min ) + '-' + round( max ) + ')' );
+            context.fillText( text, TEXT_X, TEXT_Y );
 
             context.drawImage( canvas, GRAPH_X + PR, GRAPH_Y, GRAPH_WIDTH - PR, GRAPH_HEIGHT, GRAPH_X, GRAPH_Y, GRAPH_WIDTH - PR, GRAPH_HEIGHT );
 
@@ -169,7 +225,7 @@ Stats.Panel = function ( name, fg, bg ) {
 
             context.fillStyle = bg;
             context.globalAlpha = 0.9;
-            context.fillRect( GRAPH_X + GRAPH_WIDTH - PR, GRAPH_Y, PR, round( ( 1 - ( value / maxValue ) ) * GRAPH_HEIGHT ) );
+            context.fillRect( GRAPH_X + GRAPH_WIDTH - PR, GRAPH_Y, PR, round( ( 1 - Math.min( 1, value / maxValue ) ) * GRAPH_HEIGHT ) );
 
         }
 
