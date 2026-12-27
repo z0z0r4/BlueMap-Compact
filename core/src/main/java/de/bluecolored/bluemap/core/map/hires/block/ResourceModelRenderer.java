@@ -133,7 +133,7 @@ public class ResourceModelRenderer implements BlockRenderer {
         // Random plant offset is intentionally NOT baked into vertex positions so exported
         // models remain canonical and highly compressible; the webapp restores the exact same
         // deterministic hashToFloat(x, z, seed) offset on the GPU.
-        // See: HiresVertexShader.js
+        // See: TileLoader.js (restored via sunlight bit 4 flag)
 
     }
 
@@ -300,9 +300,10 @@ public class ResourceModelRenderer implements BlockRenderer {
         tileModel.setBlocklight(face1, emissiveBlockLight);
         tileModel.setBlocklight(face2, emissiveBlockLight);
 
-        // ####### sunlight
-        tileModel.setSunlight(face1, sunLight);
-        tileModel.setSunlight(face2, sunLight);
+        // ####### sunlight (bit 4 flags randomOffset blocks for client-side restoration)
+        int encodedSunLight = block.getProperties().isRandomOffset() ? (sunLight | 0x10) : sunLight;
+        tileModel.setSunlight(face1, encodedSunLight);
+        tileModel.setSunlight(face2, encodedSunLight);
 
         // ######## AO
         float ao0 = 1f, ao1 = 1f, ao2 = 1f, ao3 = 1f;
