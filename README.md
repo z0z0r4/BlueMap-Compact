@@ -1,3 +1,37 @@
+# BlueMap-Compact
+
+> Fork of [BlueMap-Minecraft/BlueMap](https://github.com/BlueMap-Minecraft/BlueMap) focused on **pure-Java lossless 3D tile compression (PRBM v4)**, pluggable lowres image formats (`LowresFormat.REGISTRY`), optional activity-based hires culling, and a live network telemetry meter (`Stats.js`).
+
+## Key Changes (Zero New Core Dependencies)
+
+- **PRBM v4 (BMT L3) — 100% lossless 3D tile format** (`PRBMWriter.java` + `PRBMLoader.js`):
+  - **L1**: Implicit per-quad indexing (4 verts/quad instead of 6, `O(1)` shared procedural index buffer on the client — `-33.3%` VRAM).
+  - **L2**: Lossless Class A full-block face-stream grouped by `(dir, material)` with delta varints, exact 4×2-bit AO, packed light, 3-bit UV rotation/flip, and per-tile RGB tint palette.
+  - **L3**: Per-tile dynamic lossless `float32` template instancing for non-unit / rotated escape geometry (game-version & mod agnostic, `0.000000` error).
+  - Deterministic `isRandomOffset()` plant jitter moved to the browser via `sunlight` bit 4 (`0x10`) + exact 64-bit `BigInt` `hashToFloat(x, z, seed)` in `TileLoader.js` (`0` bytes on wire).
+  - Full backwards compatibility with PRBM `v1`, `v2`, `v3`, and `v4`.
+- **`LowresFormat.REGISTRY`**: Pluggable lowres tile image format API mirroring `Compression.REGISTRY` (built-in pure-Java `bluemap:png`; addons register formats like lossless WebP).
+- **`activity-mask` (`02-feat-activity-mask`)**: Standalone O(1) region/chunk precondition (`InhabitedTime`, POI/player activity) to render full 3D hires only around active areas.
+- **`lowres-fill-masked` (`03-feat-lowres-fill-masked`)**: Optional fast top-only 2D lowres fill for masked-out tiles so the entire world remains navigable in flat/lowres view.
+- **`Stats.js` `NET` panel**: Live `KB/s` and total wire bytes counter in the webapp debug panel.
+
+## Companion Addons (drop into `config/packs/`)
+
+- **[BlueMapZstd](https://github.com/z0z0r4/BlueMapZstd)** — Native `zstd-jni` levels `1..22` (`bluemap-zstd:zstd-6`, etc.). Works on **both** official upstream BlueMap and `BlueMap-Compact`.
+- **[BlueMapWebP](https://github.com/z0z0r4/BlueMapWebP)** — Lossless WebP lowres tiles (`bluemap-webp:webp`, exact 16-bit heightmap preservation) for `BlueMap-Compact`.
+
+## Measured Benchmark (12 Regions, Real Water & Lava, 4 Threads)
+
+| Configuration | Pure Render | Hires Tiles | Hires Wire | Lowres (38) | Total Disk (`du -sb`) |
+|---|---:|---:|---:|---:|---:|
+| Baseline (`v1` + `gzip-6` + PNG) | 172 s | 1,024 | 54.83 MiB | 814 KiB (PNG) | **56.18 MiB** |
+| **Compact L3 Full 3D** (`v4` + `zstd-6` + WebP) | **162 s** | 1,024 | **6.86 MiB (`7.99×`)** | 510 KiB (WebP) | **7.86 MiB (`7.14×`)** |
+| **Compact L3 + Activity R=128** | **76 s (`2.26×`)** | 262 | **1.99 MiB (`27.6×`)** | 510 KiB (WebP) | **2.99 MiB (`18.8×`)** |
+
+*Pure-Java `bluemap-cli-pure-fork.jar`: **7.2 MiB** (no `zstd-jni` or `webp-imageio` bundled).*
+
+---
+
 [![title-banner](https://bluecolored.de/paste/BluemapBanner.png)](https://bluemap.bluecolored.de/)
 
 <div align="center">
