@@ -20,6 +20,16 @@
 - **[BlueMapZstd](https://github.com/z0z0r4/BlueMapZstd)** — Native `zstd-jni` levels `1..22` (`bluemap-zstd:zstd-6`, etc.). Works on **both** official upstream BlueMap and `BlueMap-Compact`.
 - **[BlueMapWebP](https://github.com/z0z0r4/BlueMapWebP)** — Lossless WebP lowres tiles (`bluemap-webp:webp`, exact 16-bit heightmap preservation) for `BlueMap-Compact`.
 
+## Pre-Render Estimate & Benchmark
+
+```bash
+# Instant multi-threaded world scan (no resourcepack download, <50 MiB RAM even on huge worlds)
+java -jar bluemap-cli-compact.jar -c config --estimate
+
+# With isolated temp-dir benchmark sample for measured throughput, 4K disk size, and ETA
+java -jar bluemap-cli-compact.jar -c config --estimate --benchmark-sample 64
+```
+
 ## Measured Benchmark (12 Regions, Real Water & Lava, 4 Threads)
 
 | Configuration | Pure Render | Hires Tiles | Hires Wire | Lowres (38) | Total Disk (`du -sb`) |

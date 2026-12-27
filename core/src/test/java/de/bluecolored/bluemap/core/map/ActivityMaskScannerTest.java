@@ -7,10 +7,30 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class ActivityMaskScannerTest {
+
+    @Test
+    public void testRegionBitmapSetGetAndCount() {
+        ActivityMaskScanner.RegionBitmap bm = new ActivityMaskScanner.RegionBitmap();
+        bm.set(0, 0);
+        bm.set(-1, -1);
+        bm.set(32, -33);
+        bm.set(0, 0); // duplicate
+        assertTrue(bm.get(0, 0));
+        assertTrue(bm.get(-1, -1));
+        assertTrue(bm.get(32, -33));
+        assertFalse(bm.get(1, 0));
+        assertEquals(3L, bm.count());
+
+        ActivityMaskScanner.RegionBitmap dil = ActivityMaskScanner.dilateEuclidean(bm, 128);
+        assertTrue(dil.get(8, 0));
+        assertFalse(dil.get(8, 8));
+        assertTrue(dil.count() > 3L);
+    }
 
     @Test
     public void testHasPlayerPoiHandlesModernAndLegacyCasing() {
