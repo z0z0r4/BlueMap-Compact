@@ -42,35 +42,42 @@ function hashToFloat(bx, bz, seed) {
 function applyRandomOffsets(geometry, anchorX, anchorZ) {
     const sunlightAttr = geometry.getAttribute('sunlight');
     const positionAttr = geometry.getAttribute('position');
-    if (!sunlightAttr || !positionAttr || geometry.index) return;
+    if (!sunlightAttr || !positionAttr) return;
 
     const sl = sunlightAttr.array;
     const pos = positionAttr.array;
+    // PRBM v2 uses implicit per-quad indexing (4 verts/quad); PRBM v1 uses 3 verts/tri.
+    const stride = geometry.index !== null ? 4 : 3;
     let modified = false;
 
-    for (let i = 0; i + 2 < sl.length; i += 3) {
-        if ((sl[i] & RANDOM_OFFSET_FLAG) === 0 &&
-            (sl[i + 1] & RANDOM_OFFSET_FLAG) === 0 &&
-            (sl[i + 2] & RANDOM_OFFSET_FLAG) === 0) {
-            continue;
+    for (let i = 0; i + stride - 1 < sl.length; i += stride) {
+        let hasFlag = false;
+        for (let v = 0; v < stride; v++) {
+            if ((sl[i + v] & RANDOM_OFFSET_FLAG) !== 0) {
+                hasFlag = true;
+                break;
+            }
         }
+        if (!hasFlag) continue;
 
-        sl[i] &= SUNLIGHT_MASK;
-        sl[i + 1] &= SUNLIGHT_MASK;
-        sl[i + 2] &= SUNLIGHT_MASK;
-
-        const p0 = i * 3, p1 = (i + 1) * 3, p2 = (i + 2) * 3;
-        const cx = (pos[p0] + pos[p1] + pos[p2]) / 3;
-        const cz = (pos[p0 + 2] + pos[p1 + 2] + pos[p2 + 2]) / 3;
-        const bx = Math.floor(cx + anchorX);
-        const bz = Math.floor(cz + anchorZ);
+        let cx = 0, cz = 0;
+        for (let v = 0; v < stride; v++) {
+            sl[i + v] &= SUNLIGHT_MASK;
+            const p = (i + v) * 3;
+            cx += pos[p];
+            cz += pos[p + 2];
+        }
+        const bx = Math.floor(cx / stride + anchorX);
+        const bz = Math.floor(cz / stride + anchorZ);
 
         const dx = (hashToFloat(bx, bz, 123984) - 0.5) * 0.75;
         const dz = (hashToFloat(bx, bz, 345542) - 0.5) * 0.75;
 
-        pos[p0] += dx; pos[p0 + 2] += dz;
-        pos[p1] += dx; pos[p1 + 2] += dz;
-        pos[p2] += dx; pos[p2 + 2] += dz;
+        for (let v = 0; v < stride; v++) {
+            const p = (i + v) * 3;
+            pos[p] += dx;
+            pos[p + 2] += dz;
+        }
         modified = true;
     }
 

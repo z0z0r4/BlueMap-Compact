@@ -37,6 +37,41 @@ import {
 "use strict";
 
 let bigEndianPlatform = null;
+let sharedQuadIndices16 = new Uint16Array(0);
+let sharedQuadIndices32 = new Uint32Array(0);
+
+function getImplicitQuadIndices( quadCount, use32Bit ) {
+    const needed = quadCount * 6;
+    if ( use32Bit ) {
+        if ( sharedQuadIndices32.length < needed ) {
+            const newQuads = Math.max( quadCount, Math.ceil( sharedQuadIndices32.length / 6 ) * 2, 1024 );
+            sharedQuadIndices32 = new Uint32Array( newQuads * 6 );
+            for ( let q = 0, v = 0, o = 0; q < newQuads; q ++, v += 4, o += 6 ) {
+                sharedQuadIndices32[ o ]     = v;
+                sharedQuadIndices32[ o + 1 ] = v + 1;
+                sharedQuadIndices32[ o + 2 ] = v + 2;
+                sharedQuadIndices32[ o + 3 ] = v;
+                sharedQuadIndices32[ o + 4 ] = v + 2;
+                sharedQuadIndices32[ o + 5 ] = v + 3;
+            }
+        }
+        return sharedQuadIndices32.subarray( 0, needed );
+    } else {
+        if ( sharedQuadIndices16.length < needed ) {
+            const newQuads = Math.min( 16384, Math.max( quadCount, Math.ceil( sharedQuadIndices16.length / 6 ) * 2, 1024 ) );
+            sharedQuadIndices16 = new Uint16Array( newQuads * 6 );
+            for ( let q = 0, v = 0, o = 0; q < newQuads; q ++, v += 4, o += 6 ) {
+                sharedQuadIndices16[ o ]     = v;
+                sharedQuadIndices16[ o + 1 ] = v + 1;
+                sharedQuadIndices16[ o + 2 ] = v + 2;
+                sharedQuadIndices16[ o + 3 ] = v;
+                sharedQuadIndices16[ o + 4 ] = v + 2;
+                sharedQuadIndices16[ o + 5 ] = v + 3;
+            }
+        }
+        return sharedQuadIndices16.subarray( 0, needed );
+    }
+}
 
 /**
  * Check if the endianness of the platform is big-endian (most significant bit first)
@@ -138,7 +173,7 @@ function decodePrwm( buffer, offset ) {
 
     if ( version === 0 ) {
         throw new Error( 'PRWM decoder: Invalid format version: 0' );
-    } else if ( version !== 1 ) {
+    } else if ( version !== 1 && version !== 2 ) {
         throw new Error( 'PRWM decoder: Unsupported format version: ' + version );
     }
 
@@ -293,6 +328,13 @@ export class PRBMLoader {
 
         if ( data.indices !== null ) {
             bufferGeometry.setIndex( new BufferAttribute( data.indices, 1 ) );
+        } else if ( data.version === 2 ) {
+            const posAttr = bufferGeometry.getAttribute( 'position' );
+            const vertCount = posAttr ? posAttr.count : 0;
+            const quadCount = Math.floor( vertCount / 4 );
+            if ( quadCount > 0 ) {
+                bufferGeometry.setIndex( new BufferAttribute( getImplicitQuadIndices( quadCount, vertCount > 65535 ), 1 ) );
+            }
         }
 
         bufferGeometry.groups = data.groups;
