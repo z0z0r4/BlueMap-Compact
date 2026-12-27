@@ -31,12 +31,8 @@ const RANDOM_OFFSET_FLAG = 0x10;
 const SUNLIGHT_MASK = 0x0f;
 
 function hashToFloat(bx, bz, seed) {
-    const x = BigInt(bx);
-    const z = BigInt(bz);
-    const s = BigInt(seed);
-    const hash = BigInt.asIntN(64, (x * 73428767n) ^ (z * 4382893n) ^ (s * 457n));
-    const mixed = BigInt.asIntN(64, hash * BigInt.asIntN(64, hash + 456149n));
-    return Number(mixed & 0x00ffffffn) / 0x01000000;
+    const h = (Math.imul(bx | 0, 73428767) ^ Math.imul(bz | 0, 4382893) ^ Math.imul(seed | 0, 457)) | 0;
+    return (Math.imul(h, (h + 456149) | 0) & 0x00ffffff) / 16777216.0;
 }
 
 function applyRandomOffsets(geometry, anchorX, anchorZ) {
@@ -144,14 +140,17 @@ export class TileLoader {
                             return;
                         }
 
-                        let geometry = this.bufferGeometryLoader.parse(data);
-
                         let tileSize = this.tileSettings.tileSize;
                         let translate = this.tileSettings.translate;
                         let scale = this.tileSettings.scale;
                         let anchorX = tileX * tileSize.x + translate.x;
                         let anchorZ = tileZ * tileSize.z + translate.z;
-                        applyRandomOffsets(geometry, anchorX, anchorZ);
+
+                        let geometry = this.bufferGeometryLoader.parse(data, 0, anchorX, anchorZ);
+                        let version = data && data.byteLength > 0 ? new Uint8Array(data, 0, 1)[0] : 0;
+                        if (version !== 3 && version !== 4) {
+                            applyRandomOffsets(geometry, anchorX, anchorZ);
+                        }
 
                         let object = new Mesh(geometry, this.material);
                         object.position.set(anchorX, 0, anchorZ);

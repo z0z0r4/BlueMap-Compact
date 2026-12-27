@@ -40,7 +40,7 @@ let bigEndianPlatform = null;
 let sharedQuadIndices16 = new Uint16Array(0);
 let sharedQuadIndices32 = new Uint32Array(0);
 
-function getImplicitQuadIndices( quadCount, use32Bit ) {
+export function getImplicitQuadIndices( quadCount, use32Bit ) {
     const needed = quadCount * 6;
     if ( use32Bit ) {
         if ( sharedQuadIndices32.length < needed ) {
@@ -311,11 +311,11 @@ export class PRBMLoader {
         return this;
     }
 
-    parse ( arrayBuffer, offset ) {
+    parse ( arrayBuffer, offset, anchorX, anchorZ ) {
         const startOffset = offset || 0;
         const version = new Uint8Array( arrayBuffer, startOffset, 1 )[ 0 ];
         if ( version === 3 || version === 4 ) {
-            return decodePrbmV34( arrayBuffer, startOffset, version );
+            return decodePrbmV34( arrayBuffer, startOffset, version, anchorX, anchorZ );
         }
         let data = decodePrwm( arrayBuffer, offset ),
             attributesKey = Object.keys( data.attributes ),
@@ -392,14 +392,61 @@ const V3_UV_MAPS_8 = [
 
 const V3_AO_LEVELS = [63, 127, 191, 255];
 
-function decodePrbmV34( buffer, offset, version ) {
+function hashToFloat32( bx, bz, seed ) {
+    const h = ( Math.imul( bx | 0, 73428767 ) ^ Math.imul( bz | 0, 4382893 ) ^ Math.imul( seed | 0, 457 ) ) | 0;
+    return ( Math.imul( h, ( h + 456149 ) | 0 ) & 0x00ffffff ) / 16777216.0;
+}
+
+function decodePrbmV34( buffer, offset, version, anchorX, anchorZ ) {
+    const arrays = decodePrbmV34Arrays( buffer, offset, version, anchorX, anchorZ );
+    const geometry = new BufferGeometry();
+    const attrs = [
+        ['position',   arrays.posOut, 3, false],
+        ['normal',     arrays.nrmOut, 3, true],
+        ['color',      arrays.colOut, 3, true],
+        ['uv',         arrays.uvOut,  2, false],
+        ['ao',         arrays.aoOut,  1, true],
+        ['blocklight', arrays.blOut,  1, false],
+        ['sunlight',   arrays.slOut,  1, false],
+    ];
+    for ( const [name, arr, card, norm] of attrs ) {
+        const ba = new BufferAttribute( arr, card, norm );
+        ba.gpuType = FloatType;
+        geometry.setAttribute( name, ba );
+    }
+    if ( arrays.totalQuads > 0 ) {
+        geometry.setIndex( new BufferAttribute( getImplicitQuadIndices( arrays.totalQuads, arrays.vertCount > 65535 ), 1 ) );
+    }
+    geometry.groups = arrays.groups;
+    return geometry;
+}
+
+export function decodePrbmV34Arrays( buffer, offset, version, anchorX, anchorZ ) {
+    const V3_AXIS_MAP = [[0,2,1],[0,2,1],[1,0,2],[1,0,2],[2,0,1],[2,0,1]];
+    const V3_DIR_NORMALS = [[127,0,0],[-127,0,0],[0,127,0],[0,-127,0],[0,0,127],[0,0,-127]];
+    const V3_DIR_CORNERS = [
+        [[0,0],[0,1],[1,1],[1,0]],[[0,0],[1,0],[1,1],[0,1]],
+        [[0,0],[0,1],[1,1],[1,0]],[[0,0],[1,0],[1,1],[0,1]],
+        [[0,0],[1,0],[1,1],[0,1]],[[0,0],[0,1],[1,1],[1,0]],
+    ];
+    const V3_UV_MAPS_8 = [
+        [[0,0],[0,1],[1,1],[1,0]],[[0,1],[1,1],[1,0],[0,0]],
+        [[1,1],[1,0],[0,0],[0,1]],[[1,0],[0,0],[0,1],[1,1]],
+        [[0,0],[1,0],[1,1],[0,1]],[[1,0],[1,1],[0,1],[0,0]],
+        [[1,1],[0,1],[0,0],[1,0]],[[0,1],[0,0],[1,0],[1,1]],
+    ];
+    const V3_AO_LEVELS = [63,127,191,255];
+    function hashToFloat32( bx, bz, seed ) {
+        const h = ( Math.imul( bx | 0, 73428767 ) ^ Math.imul( bz | 0, 4382893 ) ^ Math.imul( seed | 0, 457 ) ) | 0;
+        return ( Math.imul( h, ( h + 456149 ) | 0 ) & 0x00ffffff ) / 16777216.0;
+    }
+    const applyOffsets = ( anchorX !== undefined && anchorZ !== undefined );
     const u8 = new Uint8Array( buffer, offset );
     const dv = new DataView( buffer, offset );
     let p = 0;
     p ++; // version (3 or 4)
     p ++; // HEADER_BITS
-    const totalVerts = u8[ p ] | ( u8[ p + 1 ] << 8 ) | ( u8[ p + 2 ] << 16 );
-    p += 3;
+    p += 3; // totalVerts (derived below as totalQuads * 4)
     p += 3; // indicesNumber (0)
     const caGroupCount = dv.getUint32( p, true ); p += 4;
     const caCount = dv.getUint32( p, true ); p += 4;
@@ -475,6 +522,39 @@ function decodePrbmV34( buffer, offset, version ) {
         }
     }
 
+    // Pass 1: Counting-sort tally per distinct materialIndex (ascending order matches ArrayTileModel.sort())
+    const matCounts = new Map();
+    for ( let g = 0; g < caGroupCount; g ++ ) {
+        const { mat, count } = caGroups[ g ];
+        if ( count > 0 ) matCounts.set( mat, ( matCounts.get( mat ) || 0 ) + count );
+    }
+    if ( escCount > 0 && version === 3 ) {
+        for ( let g = 0; g < escGroupCount; g ++ ) {
+            const { mat, count } = escGroups[ g ];
+            if ( count > 0 ) matCounts.set( mat, ( matCounts.get( mat ) || 0 ) + count );
+        }
+    } else if ( escCount > 0 && version === 4 ) {
+        for ( let g = 0; g < escGroupCount; g ++ ) {
+            const { tid, count } = instGroups[ g ];
+            if ( count > 0 ) {
+                const mat = tmplMat[ tid ];
+                matCounts.set( mat, ( matCounts.get( mat ) || 0 ) + count );
+            }
+        }
+    }
+
+    const sortedMats = Array.from( matCounts.keys() ).sort( ( a, b ) => a - b );
+    const matCursor = new Map();
+    const groups = new Array( sortedMats.length );
+    let prefixQ = 0;
+    for ( let i = 0; i < sortedMats.length; i ++ ) {
+        const mat = sortedMats[ i ];
+        const cnt = matCounts.get( mat );
+        matCursor.set( mat, prefixQ );
+        groups[ i ] = { materialIndex: mat, start: prefixQ * 6, count: cnt * 6 };
+        prefixQ += cnt;
+    }
+
     const totalQuads = caCount + escCount;
     const vertCount = totalQuads * 4;
     const posOut = new Float32Array( vertCount * 3 );
@@ -485,8 +565,6 @@ function decodePrbmV34( buffer, offset, version ) {
     const blOut  = new Int8Array( vertCount );
     const slOut  = new Int8Array( vertCount );
 
-    const groups = [];
-    let outQ = 0;
     let cp = coordsStart;
     let tp = 0;
     let caIdx = 0;
@@ -502,13 +580,14 @@ function decodePrbmV34( buffer, offset, version ) {
         return ( z >>> 1 ) ^ -( z & 1 );
     }
 
+    // Pass 2a: Scatter Class A quads directly into their contiguous materialIndex slot
     for ( let g = 0; g < caGroupCount; g ++ ) {
         const { dir, mat, count } = caGroups[ g ];
         const axes = V3_AXIS_MAP[ dir ];
         const ac = axes[ 0 ], au = axes[ 1 ], av = axes[ 2 ];
         const nrm = V3_DIR_NORMALS[ dir ];
         const baseCorners = V3_DIR_CORNERS[ dir ];
-        groups.push({ materialIndex: mat, start: outQ * 6, count: count * 6 });
+        let dstQ = matCursor.get( mat );
 
         let plane = 0, vv = 0, uu = 0;
         for ( let k = 0; k < count; k ++ ) {
@@ -530,7 +609,7 @@ function decodePrbmV34( buffer, offset, version ) {
             const bl = lightB & 0x0F;
             const uvm = V3_UV_MAPS_8[ uvId ];
 
-            const baseV = outQ * 4;
+            const baseV = dstQ * 4;
             for ( let m = 0; m < 4; m ++ ) {
                 const vi = baseV + m;
                 const corner = baseCorners[ ( m + diagFlip ) & 3 ];
@@ -551,33 +630,55 @@ function decodePrbmV34( buffer, offset, version ) {
                 blOut[ vi ] = bl;
                 slOut[ vi ] = sl;
             }
-            outQ ++;
+            dstQ ++;
         }
+        matCursor.set( mat, dstQ );
     }
 
-    // Decode Escape stream (v3 raw quads or v4 template instanced)
+    // Pass 2b: Scatter Escape stream quads (v3 raw or v4 template instanced)
     if ( escCount > 0 && version === 3 ) {
+        const ePos = new Float32Array( buffer.slice( offset + p, offset + p + escCount * 48 ) ); p += escCount * 48;
+        const eNrm = new Int8Array( buffer, offset + p, escCount * 12 ); p += escCount * 12;
+        const eCol = new Uint8Array( buffer, offset + p, escCount * 12 ); p += escCount * 12;
+        const eUv  = new Float32Array( buffer.slice( offset + p, offset + p + escCount * 32 ) ); p += escCount * 32;
+        const eAo  = new Uint8Array( buffer, offset + p, escCount * 4 ); p += escCount * 4;
+        const eBl  = new Int8Array( buffer, offset + p, escCount * 4 ); p += escCount * 4;
+        const eSl  = new Int8Array( buffer, offset + p, escCount * 4 ); p += escCount * 4;
+
+        let srcQ = 0;
         for ( let g = 0; g < escGroupCount; g ++ ) {
             const { mat, count } = escGroups[ g ];
-            groups.push({ materialIndex: mat, start: outQ * 6, count: count * 6 });
-            outQ += count;
+            const dstQ = matCursor.get( mat );
+            const dstBaseV = dstQ * 4;
+            const srcBaseV = srcQ * 4;
+            posOut.set( ePos.subarray( srcBaseV * 3, ( srcBaseV + count * 4 ) * 3 ), dstBaseV * 3 );
+            nrmOut.set( eNrm.subarray( srcBaseV * 3, ( srcBaseV + count * 4 ) * 3 ), dstBaseV * 3 );
+            colOut.set( eCol.subarray( srcBaseV * 3, ( srcBaseV + count * 4 ) * 3 ), dstBaseV * 3 );
+            uvOut.set(  eUv.subarray(  srcBaseV * 2, ( srcBaseV + count * 4 ) * 2 ), dstBaseV * 2 );
+            aoOut.set(  eAo.subarray(  srcBaseV, srcBaseV + count * 4 ), dstBaseV );
+            blOut.set(  eBl.subarray(  srcBaseV, srcBaseV + count * 4 ), dstBaseV );
+            slOut.set(  eSl.subarray(  srcBaseV, srcBaseV + count * 4 ), dstBaseV );
+            if ( applyOffsets ) {
+                for ( let q = 0; q < count; q ++ ) {
+                    const bv = dstBaseV + q * 4;
+                    if ( ( slOut[ bv ] & 0x10 ) === 0 && ( slOut[ bv + 1 ] & 0x10 ) === 0 && ( slOut[ bv + 2 ] & 0x10 ) === 0 && ( slOut[ bv + 3 ] & 0x10 ) === 0 ) continue;
+                    const p0 = bv * 3;
+                    const cx = ( posOut[ p0 ] + posOut[ p0 + 3 ] + posOut[ p0 + 6 ] + posOut[ p0 + 9 ] ) * 0.25;
+                    const cz = ( posOut[ p0 + 2 ] + posOut[ p0 + 5 ] + posOut[ p0 + 8 ] + posOut[ p0 + 11 ] ) * 0.25;
+                    const bx = Math.floor( cx + anchorX );
+                    const bz = Math.floor( cz + anchorZ );
+                    const dx = ( hashToFloat32( bx, bz, 123984 ) - 0.5 ) * 0.75;
+                    const dz = ( hashToFloat32( bx, bz, 345542 ) - 0.5 ) * 0.75;
+                    for ( let v = 0; v < 4; v ++ ) {
+                        slOut[ bv + v ] &= 0x0F;
+                        posOut[ p0 + v * 3 ] += dx;
+                        posOut[ p0 + v * 3 + 2 ] += dz;
+                    }
+                }
+            }
+            srcQ += count;
+            matCursor.set( mat, dstQ + count );
         }
-        const dstBaseV = caCount * 4;
-        const ePosLen = escCount * 12;
-        const eNrmLen = escCount * 12;
-        const eColLen = escCount * 12;
-        const eUvLen  = escCount * 8;
-        const eAoLen  = escCount * 4;
-        const eBlLen  = escCount * 4;
-        const eSlLen  = escCount * 4;
-
-        posOut.set( new Float32Array( buffer.slice( offset + p, offset + p + ePosLen * 4 ) ), dstBaseV * 3 ); p += ePosLen * 4;
-        nrmOut.set( new Int8Array( buffer, offset + p, eNrmLen ), dstBaseV * 3 ); p += eNrmLen;
-        colOut.set( new Uint8Array( buffer, offset + p, eColLen ), dstBaseV * 3 ); p += eColLen;
-        uvOut.set( new Float32Array( buffer.slice( offset + p, offset + p + eUvLen * 4 ) ), dstBaseV * 2 ); p += eUvLen * 4;
-        aoOut.set( new Uint8Array( buffer, offset + p, eAoLen ), dstBaseV ); p += eAoLen;
-        blOut.set( new Int8Array( buffer, offset + p, eBlLen ), dstBaseV ); p += eBlLen;
-        slOut.set( new Int8Array( buffer, offset + p, eSlLen ), dstBaseV ); p += eSlLen;
     } else if ( escCount > 0 && version === 4 ) {
         cp = instCoordsStart;
         let ii = 0;
@@ -587,7 +688,7 @@ function decodePrbmV34( buffer, offset, version ) {
             const nx = tmplNrm[ tid * 3 ], ny = tmplNrm[ tid * 3 + 1 ], nz = tmplNrm[ tid * 3 + 2 ];
             const tp0 = tid * 12;
             const tu0 = tid * 8;
-            groups.push({ materialIndex: mat, start: outQ * 6, count: count * 6 });
+            let dstQ = matCursor.get( mat );
 
             let by = 0, bz = 0, bx = 0;
             for ( let k = 0; k < count; k ++ ) {
@@ -595,18 +696,29 @@ function decodePrbmV34( buffer, offset, version ) {
                 bz += readSVarint();
                 bx += readSVarint();
                 const blv = instBl[ ii ];
-                const slv = instSl[ ii ];
+                let slv = instSl[ ii ];
                 const cr = instCol[ ii * 3 ], cg = instCol[ ii * 3 + 1 ], cb = instCol[ ii * 3 + 2 ];
                 const ao0 = ii * 4;
                 ii ++;
 
-                const baseV = outQ * 4;
+                let offX = 0, offZ = 0;
+                if ( applyOffsets && ( slv & 0x10 ) !== 0 ) {
+                    slv &= 0x0F;
+                    const cx = ( tmplPos[ tp0 ] + tmplPos[ tp0 + 3 ] + tmplPos[ tp0 + 6 ] + tmplPos[ tp0 + 9 ] ) * 0.25 + bx;
+                    const cz = ( tmplPos[ tp0 + 2 ] + tmplPos[ tp0 + 5 ] + tmplPos[ tp0 + 8 ] + tmplPos[ tp0 + 11 ] ) * 0.25 + bz;
+                    const wbx = Math.floor( cx + anchorX );
+                    const wbz = Math.floor( cz + anchorZ );
+                    offX = ( hashToFloat32( wbx, wbz, 123984 ) - 0.5 ) * 0.75;
+                    offZ = ( hashToFloat32( wbx, wbz, 345542 ) - 0.5 ) * 0.75;
+                }
+
+                const baseV = dstQ * 4;
                 for ( let v = 0; v < 4; v ++ ) {
                     const vi = baseV + v;
                     const po = vi * 3;
-                    posOut[ po ]     = tmplPos[ tp0 + v * 3 ]     + bx;
+                    posOut[ po ]     = tmplPos[ tp0 + v * 3 ]     + bx + offX;
                     posOut[ po + 1 ] = tmplPos[ tp0 + v * 3 + 1 ] + by;
-                    posOut[ po + 2 ] = tmplPos[ tp0 + v * 3 + 2 ] + bz;
+                    posOut[ po + 2 ] = tmplPos[ tp0 + v * 3 + 2 ] + bz + offZ;
                     nrmOut[ po ]     = nx;
                     nrmOut[ po + 1 ] = ny;
                     nrmOut[ po + 2 ] = nz;
@@ -620,29 +732,11 @@ function decodePrbmV34( buffer, offset, version ) {
                     blOut[ vi ] = blv;
                     slOut[ vi ] = slv;
                 }
-                outQ ++;
+                dstQ ++;
             }
+            matCursor.set( mat, dstQ );
         }
     }
 
-    const geometry = new BufferGeometry();
-    const attrs = [
-        ['position',   posOut, 3, false],
-        ['normal',     nrmOut, 3, true],
-        ['color',      colOut, 3, true],
-        ['uv',         uvOut,  2, false],
-        ['ao',         aoOut,  1, true],
-        ['blocklight', blOut,  1, false],
-        ['sunlight',   slOut,  1, false],
-    ];
-    for ( const [name, arr, card, norm] of attrs ) {
-        const ba = new BufferAttribute( arr, card, norm );
-        ba.gpuType = FloatType;
-        geometry.setAttribute( name, ba );
-    }
-    if ( totalQuads > 0 ) {
-        geometry.setIndex( new BufferAttribute( getImplicitQuadIndices( totalQuads, vertCount > 65535 ), 1 ) );
-    }
-    geometry.groups = groups;
-    return geometry;
+    return { totalQuads, vertCount, posOut, nrmOut, colOut, uvOut, aoOut, blOut, slOut, groups, offsetsApplied: applyOffsets };
 }
