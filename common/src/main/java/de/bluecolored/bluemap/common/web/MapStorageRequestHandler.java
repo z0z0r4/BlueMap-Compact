@@ -77,7 +77,7 @@ public class MapStorageRequestHandler extends HttpGetHandler {
 
                 HttpResponse response = new HttpResponse(HttpStatusCode.OK);
                 if (lod == 0) response.setHeader("Content-Type", "application/octet-stream");
-                else response.setHeader("Content-Type", "webp".equalsIgnoreCase(mapStorage.getLowresFormat()) ? "image/webp" : "image/png");
+                else response.setHeader("Content-Type", mapStorage.getLowresFormat().getMimeType());
 
                 return StreamUtil.closeOnError(in, data -> writeToResponse(data, response, request, requestGzipped));
             }
@@ -115,8 +115,7 @@ public class MapStorageRequestHandler extends HttpGetHandler {
                 response.setBody(data);
             } else if (
                     compression != Compression.GZIP &&
-                    !response.hasHeaderValue("Content-Type", "image/png") &&
-                    !response.hasHeaderValue("Content-Type", "image/webp") &&
+                    !isImageContentType(response) &&
                     acceptsEncoding(request, Compression.GZIP.getId())
             ) {
                 response.setHeader("Content-Encoding", Compression.GZIP.getId());
@@ -142,6 +141,17 @@ public class MapStorageRequestHandler extends HttpGetHandler {
             }
         }
         return response;
+    }
+
+    private static boolean isImageContentType(HttpResponse response) {
+        HttpHeader header = response.getHeader("Content-Type");
+        if (header == null) return false;
+        for (String value : header.getValues()) {
+            if (value != null && value.trim().toLowerCase().startsWith("image/")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean acceptsEncoding(HttpHeaderCarrier headerCarrier, String encoding) {

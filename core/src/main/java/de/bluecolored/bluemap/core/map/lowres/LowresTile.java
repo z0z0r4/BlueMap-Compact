@@ -25,20 +25,13 @@
 package de.bluecolored.bluemap.core.map.lowres;
 
 import com.flowpowered.math.vector.Vector2i;
-import com.luciad.imageio.webp.WebPWriteParam;
 import de.bluecolored.bluemap.core.util.math.Color;
 import lombok.Getter;
 
-import javax.imageio.IIOImage;
-import javax.imageio.ImageIO;
-import javax.imageio.ImageWriteParam;
-import javax.imageio.ImageWriter;
-import javax.imageio.stream.ImageOutputStream;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.util.Iterator;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class LowresTile {
@@ -58,8 +51,12 @@ public class LowresTile {
     }
 
     public LowresTile(Vector2i tileSize, InputStream in) throws IOException {
+        this(tileSize, in, LowresFormat.PNG);
+    }
+
+    public LowresTile(Vector2i tileSize, InputStream in, LowresFormat format) throws IOException {
         this.size = tileSize.add(1, 1); // add 1 for seamless edges
-        this.texture = ImageIO.read(in);
+        this.texture = format.read(in);
         this.modified = false;
 
         if (this.texture == null) {
@@ -106,42 +103,16 @@ public class LowresTile {
     }
 
     public void save(OutputStream out) throws IOException {
-        save(out, "png");
+        save(out, LowresFormat.PNG);
     }
 
-    public void save(OutputStream out, String format) throws IOException {
+    public void save(OutputStream out, LowresFormat format) throws IOException {
         lock.writeLock().lock();
         try {
-            if ("webp".equalsIgnoreCase(format)) {
-                writeLosslessWebp(texture, out);
-            } else {
-                ImageIO.write(texture, "png", out);
-            }
+            format.write(texture, out);
             modified = false;
         } finally {
             lock.writeLock().unlock();
-        }
-    }
-
-    private static void writeLosslessWebp(BufferedImage image, OutputStream out) throws IOException {
-        Iterator<ImageWriter> writers = ImageIO.getImageWritersByMIMEType("image/webp");
-        if (!writers.hasNext()) {
-            throw new IOException("No registered ImageWriter found for image/webp");
-        }
-        ImageWriter writer = writers.next();
-        try (ImageOutputStream ios = ImageIO.createImageOutputStream(out)) {
-            if (ios == null) {
-                throw new IOException("Failed to create ImageOutputStream for WebP");
-            }
-            WebPWriteParam writeParam = new WebPWriteParam(writer.getLocale());
-            writeParam.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
-            // MUST be lossless: lossy WebP corrupts the bit-packed 16-bit heightmap in the bottom half!
-            writeParam.setCompressionType(writeParam.getCompressionTypes()[WebPWriteParam.LOSSLESS_COMPRESSION]);
-            writer.setOutput(ios);
-            writer.write(null, new IIOImage(image, null, null), writeParam);
-            ios.flush();
-        } finally {
-            writer.dispose();
         }
     }
 

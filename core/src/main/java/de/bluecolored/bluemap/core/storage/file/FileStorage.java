@@ -25,6 +25,7 @@
 package de.bluecolored.bluemap.core.storage.file;
 
 import com.github.benmanes.caffeine.cache.LoadingCache;
+import de.bluecolored.bluemap.core.map.lowres.LowresFormat;
 import de.bluecolored.bluemap.core.storage.Storage;
 import de.bluecolored.bluemap.core.storage.compression.Compression;
 import de.bluecolored.bluemap.core.util.Caches;
@@ -41,10 +42,10 @@ public class FileStorage implements Storage {
     private final LoadingCache<String, FileMapStorage> mapStorages;
 
     public FileStorage(Path root, Compression compression, boolean atomic) {
-        this(root, compression, atomic, "png");
+        this(root, compression, atomic, LowresFormat.PNG);
     }
 
-    public FileStorage(Path root, Compression compression, boolean atomic, String lowresFormat) {
+    public FileStorage(Path root, Compression compression, boolean atomic, LowresFormat lowresFormat) {
         this.root = root;
         mapStorages = Caches.build(id -> new FileMapStorage(root.resolve(id), compression, atomic, lowresFormat));
     }

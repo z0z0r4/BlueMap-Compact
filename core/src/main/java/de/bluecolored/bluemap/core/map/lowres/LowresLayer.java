@@ -53,7 +53,7 @@ public class LowresLayer {
     private static final Vector2iCache VECTOR_2_I_CACHE = new Vector2iCache();
 
     private final GridStorage storage;
-    private final String format;
+    private final LowresFormat format;
 
     private final Grid tileGrid;
     private final int lodFactor;
@@ -70,15 +70,15 @@ public class LowresLayer {
             GridStorage storage, Grid tileGrid, int lodFactor,
             int lod, @Nullable LowresLayer nextLayer
     ) {
-        this(storage, tileGrid, lodFactor, lod, nextLayer, "png");
+        this(storage, tileGrid, lodFactor, lod, nextLayer, LowresFormat.PNG);
     }
 
     public LowresLayer(
             GridStorage storage, Grid tileGrid, int lodFactor,
-            int lod, @Nullable LowresLayer nextLayer, String format
+            int lod, @Nullable LowresLayer nextLayer, LowresFormat format
     ) {
         this.storage = storage;
-        this.format = format;
+        this.format = format != null ? format : LowresFormat.PNG;
 
         this.tileGrid = tileGrid;
         this.lodFactor = lodFactor;
@@ -137,7 +137,7 @@ public class LowresLayer {
 
     private LowresTile createTile(Vector2i tilePos) {
         try (InputStream in = storage.read(tilePos.getX(), tilePos.getY())) {
-            if (in != null) return new LowresTile(tileGrid.getGridSize(), in);
+            if (in != null) return new LowresTile(tileGrid.getGridSize(), in, format);
         } catch (IOException e) {
             Logger.global.logError("Failed to load tile " + tilePos + " (lod: " + lod + ")", e);
         }

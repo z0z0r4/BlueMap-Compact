@@ -25,6 +25,7 @@
 package de.bluecolored.bluemap.common.config.storage;
 
 import de.bluecolored.bluemap.common.config.ConfigurationException;
+import de.bluecolored.bluemap.core.map.lowres.LowresFormat;
 import de.bluecolored.bluemap.core.storage.compression.Compression;
 import de.bluecolored.bluemap.core.storage.file.FileStorage;
 import lombok.Getter;
@@ -39,20 +40,15 @@ public class FileConfig extends StorageConfig {
 
     private Path root = Path.of("bluemap", "web", "maps");
     private String compression = Compression.GZIP.getKey().getFormatted();
-    private int compressionLevel = Compression.DEFAULT_ZSTD_LEVEL;
-    private String lowresFormat = "webp";
+    private String lowresFormat = LowresFormat.PNG.getKey().getFormatted();
     private boolean atomic = true;
 
     public Compression getCompression() throws ConfigurationException {
-        return parseKey(Compression.REGISTRY, compression, "compression").withLevel(compressionLevel);
+        return parseKey(Compression.REGISTRY, compression, "compression");
     }
 
-    public String getLowresFormat() throws ConfigurationException {
-        String lower = lowresFormat == null ? "png" : lowresFormat.trim().toLowerCase();
-        if (!lower.equals("png") && !lower.equals("webp")) {
-            throw new ConfigurationException("Invalid lowres-format '" + lowresFormat + "'. Available formats: png, webp");
-        }
-        return lower;
+    public LowresFormat getLowresFormat() throws ConfigurationException {
+        return parseKey(LowresFormat.REGISTRY, lowresFormat, "lowres-format");
     }
 
     @Override

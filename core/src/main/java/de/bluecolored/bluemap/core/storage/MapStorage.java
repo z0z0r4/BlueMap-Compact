@@ -24,6 +24,8 @@
  */
 package de.bluecolored.bluemap.core.storage;
 
+import de.bluecolored.bluemap.core.map.lowres.LowresFormat;
+
 import java.io.IOException;
 import java.util.function.DoublePredicate;
 
@@ -40,10 +42,10 @@ public interface MapStorage {
     GridStorage lowresTiles(int lod);
 
     /**
-     * Returns the image format used for lowres-tiles (e.g. "png" or "webp").
+     * Returns the image format used for lowres-tiles (e.g. {@link LowresFormat#PNG}).
      */
-    default String getLowresFormat() {
-        return "png";
+    default LowresFormat getLowresFormat() {
+        return LowresFormat.PNG;
     }
 
     /**

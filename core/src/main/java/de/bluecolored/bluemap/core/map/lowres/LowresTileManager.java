@@ -36,7 +36,7 @@ public class LowresTileManager implements TileMetaConsumer {
 
     private final Grid tileGrid;
     private final int lodFactor, lodCount;
-    private final String format;
+    private final LowresFormat format;
 
     private final LowresLayer[] layers;
 
@@ -89,7 +89,7 @@ public class LowresTileManager implements TileMetaConsumer {
         return lodFactor;
     }
 
-    public String getFormat() {
+    public LowresFormat getFormat() {
         return format;
     }
 

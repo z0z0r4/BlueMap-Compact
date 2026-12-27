@@ -66,7 +66,6 @@ public class SQLConfig extends StorageConfig {
     private String tablePrefix = "bluemap_";
 
     private String compression = Compression.GZIP.getKey().getFormatted();
-    private int compressionLevel = Compression.DEFAULT_ZSTD_LEVEL;
 
     @Getter(AccessLevel.NONE)
     private transient URL driverJarURL = null;
@@ -94,7 +93,7 @@ public class SQLConfig extends StorageConfig {
     }
 
     public Compression getCompression() throws ConfigurationException {
-        return parseKey(Compression.REGISTRY, compression, "compression").withLevel(compressionLevel);
+        return parseKey(Compression.REGISTRY, compression, "compression");
     }
 
     public Dialect getDialect() throws ConfigurationException {

@@ -24,12 +24,11 @@
  */
 package de.bluecolored.bluemap.core.storage.compression;
 
-import com.github.luben.zstd.Zstd;
-import com.github.luben.zstd.ZstdInputStream;
-import com.github.luben.zstd.ZstdOutputStream;
 import de.bluecolored.bluemap.core.util.Key;
 import de.bluecolored.bluemap.core.util.Keyed;
 import de.bluecolored.bluemap.core.util.Registry;
+import io.airlift.compress.zstd.ZstdInputStream;
+import io.airlift.compress.zstd.ZstdOutputStream;
 import net.jpountz.lz4.LZ4BlockInputStream;
 import net.jpountz.lz4.LZ4BlockOutputStream;
 
@@ -43,12 +42,10 @@ import java.util.zip.InflaterInputStream;
 
 public interface Compression extends Keyed {
 
-    int DEFAULT_ZSTD_LEVEL = 6;
-
     Compression NONE = new NoCompression(Key.bluemap("none"), "none", "");
     Compression GZIP = new BufferedCompression(Key.bluemap("gzip"), "gzip", ".gz", GZIPOutputStream::new, GZIPInputStream::new);
     Compression DEFLATE = new BufferedCompression(Key.bluemap("deflate"), "deflate", ".deflate", DeflaterOutputStream::new, InflaterInputStream::new);
-    Compression ZSTD = zstd(DEFAULT_ZSTD_LEVEL);
+    Compression ZSTD = new BufferedCompression(Key.bluemap("zstd"), "zstd", ".zst", ZstdOutputStream::new, ZstdInputStream::new);
     Compression LZ4 = new BufferedCompression(Key.bluemap("lz4"), "lz4", ".lz4", LZ4BlockOutputStream::new, LZ4BlockInputStream::new);
 
     Registry<Compression> REGISTRY = new Registry<>(
@@ -59,22 +56,6 @@ public interface Compression extends Keyed {
             LZ4
     );
 
-    static Compression zstd(int level) {
-        int clamped = Math.max(Zstd.minCompressionLevel(), Math.min(Zstd.maxCompressionLevel(), level));
-        return new BufferedCompression(
-                Key.bluemap("zstd"),
-                "zstd",
-                ".zst",
-                out -> new ZstdOutputStream(out, clamped),
-                ZstdInputStream::new
-        ) {
-            @Override
-            public Compression withLevel(int newLevel) {
-                return zstd(newLevel);
-            }
-        };
-    }
-
     String getId();
 
     String getFileSuffix();
@@ -82,9 +63,5 @@ public interface Compression extends Keyed {
     OutputStream compress(OutputStream out) throws IOException;
 
     InputStream decompress(InputStream in) throws IOException;
-
-    default Compression withLevel(int level) {
-        return this;
-    }
 
 }
