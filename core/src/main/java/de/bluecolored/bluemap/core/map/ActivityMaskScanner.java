@@ -202,13 +202,15 @@ public class ActivityMaskScanner {
         return new ActivityMaskScanner(seeds, active, radiusBlocks);
     }
 
-    private static boolean hasPlayerPoi(Object parsed) {
+    static boolean hasPlayerPoi(Object parsed) {
         if (!(parsed instanceof Map<?, ?> root)) return false;
         Object sectionsObj = root.get("sections");
+        if (sectionsObj == null) sectionsObj = root.get("Sections");
         if (!(sectionsObj instanceof Map<?, ?> sections)) return false;
         for (Object secVal : sections.values()) {
             if (!(secVal instanceof Map<?, ?> sec)) continue;
             Object recordsObj = sec.get("records");
+            if (recordsObj == null) recordsObj = sec.get("Records");
             if (!(recordsObj instanceof List<?> records)) continue;
             for (Object recObj : records) {
                 if (!(recObj instanceof Map<?, ?> rec)) continue;

@@ -3,12 +3,30 @@ package de.bluecolored.bluemap.core.map;
 import de.bluecolored.bluemap.core.util.Grid;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class ActivityMaskScannerTest {
+
+    @Test
+    public void testHasPlayerPoiHandlesModernAndLegacyCasing() {
+        Map<String, Object> modern = Map.of(
+                "sections", Map.of("4", Map.of(
+                        "records", List.of(Map.of("type", "minecraft:nether_portal"))
+                ))
+        );
+        Map<String, Object> legacy118 = Map.of(
+                "Sections", Map.of("4", Map.of(
+                        "Records", List.of(Map.of("type", "minecraft:nether_portal"))
+                ))
+        );
+        assertTrue(ActivityMaskScanner.hasPlayerPoi(modern));
+        assertTrue(ActivityMaskScanner.hasPlayerPoi(legacy118));
+    }
 
     @Test
     public void testEuclideanDilationAndTileLookup() {
