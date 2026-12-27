@@ -73,6 +73,14 @@ public interface MapSettings extends RenderSettings {
         return 128;
     }
 
+    /**
+     * When true, tiles excluded by ANY mask (render-mask, min-inhabited-time, or activity-mask)
+     * still render 2D top-only lowres terrain instead of becoming blank void.
+     */
+    default boolean isLowresFillMasked() {
+        return false;
+    }
+
     @Override
     default boolean isSaveHiresLayer() {
         return isEnableHires();

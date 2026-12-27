@@ -206,7 +206,11 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
                 case RENDER -> {
                     TileState failedState = checkTileRenderPreconditions(tile);
                     if (failedState != null){
-                        map.unrenderTile(tile);
+                        if (failedState == TileState.LOW_INHABITED_TIME && map.getMapSettings().isLowresFillMasked()) {
+                            map.renderLowresOnly(tile);
+                        } else {
+                            map.unrenderTile(tile);
+                        }
                         yield failedState;
                     }
 
@@ -215,7 +219,11 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
                 }
 
                 case DELETE -> {
-                    map.unrenderTile(tile);
+                    if (map.getMapSettings().isLowresFillMasked() && action.state() == TileState.OUT_OF_BOUNDS && hasGeneratedLightChunks(tile)) {
+                        map.renderLowresOnly(tile);
+                    } else {
+                        map.unrenderTile(tile);
+                    }
                     yield action.state();
                 }
 
@@ -341,6 +349,24 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
 
         boolean isFullyInsideBounds = map.getMapSettings().isInsideRenderBoundaries(tile, tileGrid, false);
         return isFullyInsideBounds ? BoundsSituation.INSIDE : BoundsSituation.EDGE;
+    }
+
+    private boolean hasGeneratedLightChunks(Vector2i tile) {
+        boolean requireLight = !map.getMapSettings().isIgnoreMissingLightData();
+        boolean anyGenerated = false;
+        int minX = tileGrid.getCellMinX(tile.getX(), chunkGrid),
+            maxX = tileGrid.getCellMaxX(tile.getX(), chunkGrid),
+            minZ = tileGrid.getCellMinY(tile.getY(), chunkGrid),
+            maxZ = tileGrid.getCellMaxY(tile.getY(), chunkGrid);
+        for (int cx = minX; cx <= maxX; cx++) {
+            for (int cz = minZ; cz <= maxZ; cz++) {
+                Chunk chunk = map.getWorld().getChunk(cx, cz);
+                if (chunk == Chunk.ERRORED_CHUNK) return false;
+                if (requireLight && (!chunk.isGenerated() || !chunk.hasLightData())) return false;
+                if (chunk.isGenerated()) anyGenerated = true;
+            }
+        }
+        return anyGenerated;
     }
 
     private @Nullable TileState checkTileRenderPreconditions(Vector2i tile) {

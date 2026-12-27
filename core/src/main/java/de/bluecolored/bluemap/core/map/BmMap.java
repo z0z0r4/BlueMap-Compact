@@ -158,6 +158,12 @@ public class BmMap {
         tilesRendered ++;
     }
 
+    public void renderLowresOnly(Vector2i tile) {
+        if (!tileFilter.test(tile)) return;
+        hiresModelManager.deleteHiresTile(tile);
+        hiresModelManager.render(tile, lowresTileManager, false);
+    }
+
     public void unrenderTile(Vector2i tile) {
         hiresModelManager.unrender(tile, lowresTileManager);
     }

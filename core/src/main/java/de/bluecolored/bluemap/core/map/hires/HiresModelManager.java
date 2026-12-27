@@ -48,6 +48,7 @@ public class HiresModelManager {
     private final World world;
     private final GridStorage storage;
     private final ThreadLocal<Collection<RenderPass>> renderPasses;
+    private final ThreadLocal<Collection<RenderPass>> topOnlyRenderPasses;
     private final List<Consumer<Vector2i>> tileUpdateListeners = new CopyOnWriteArrayList<>();
 
     @Getter
@@ -61,6 +62,11 @@ public class HiresModelManager {
         Collection<RenderPassType> renderPassTypes = List.copyOf(RenderPassType.REGISTRY.values());
         this.renderPasses = ThreadLocal.withInitial(() -> renderPassTypes.stream()
                 .map(type -> type.create(resourcePack, textureGallery, renderSettings))
+                .toList()
+        );
+        RenderSettings topOnlySettings = new TopOnlyRenderSettings(renderSettings);
+        this.topOnlyRenderPasses = ThreadLocal.withInitial(() -> renderPassTypes.stream()
+                .map(type -> type.create(resourcePack, textureGallery, topOnlySettings))
                 .toList()
         );
     }
@@ -92,7 +98,7 @@ public class HiresModelManager {
             ArrayTileModel.instancePool().recycleInstance(model);
         } else {
             TileModelView modelView = new TileModelView(VoidTileModel.INSTANCE);
-            for (RenderPass renderPass : renderPasses.get()) {
+            for (RenderPass renderPass : topOnlyRenderPasses.get()) {
                 renderPass.render(world, modelMin, modelMax, modelAnchor, modelView.initialize(), tileMetaConsumer);
             }
         }
@@ -103,6 +109,14 @@ public class HiresModelManager {
      * Un-renders a tile.
      * The hires tile is deleted and the tileMetaConsumer (lowres) is updated with default values in the tiles area.
      */
+    public void deleteHiresTile(Vector2i tile) {
+        try {
+            storage.delete(tile.getX(), tile.getY());
+        } catch (IOException ex) {
+            Logger.global.logError("Failed to delete hires model: " + tile, ex);
+        }
+    }
+
     public void unrender(Vector2i tile, TileMetaConsumer tileMetaConsumer) {
         try {
             storage.delete(tile.getX(), tile.getY());
