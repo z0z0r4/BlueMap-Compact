@@ -314,8 +314,8 @@ export class PRBMLoader {
     parse ( arrayBuffer, offset ) {
         const startOffset = offset || 0;
         const version = new Uint8Array( arrayBuffer, startOffset, 1 )[ 0 ];
-        if ( version === 3 ) {
-            return decodePrbmV3( arrayBuffer, startOffset );
+        if ( version === 3 || version === 4 ) {
+            return decodePrbmV34( arrayBuffer, startOffset, version );
         }
         let data = decodePrwm( arrayBuffer, offset ),
             attributesKey = Object.keys( data.attributes ),
@@ -392,11 +392,11 @@ const V3_UV_MAPS_8 = [
 
 const V3_AO_LEVELS = [63, 127, 191, 255];
 
-function decodePrbmV3( buffer, offset ) {
+function decodePrbmV34( buffer, offset, version ) {
     const u8 = new Uint8Array( buffer, offset );
     const dv = new DataView( buffer, offset );
     let p = 0;
-    const version = u8[ p ++ ]; // 3
+    p ++; // version (3 or 4)
     p ++; // HEADER_BITS
     const totalVerts = u8[ p ] | ( u8[ p + 1 ] << 8 ) | ( u8[ p + 2 ] << 16 );
     p += 3;
@@ -434,14 +434,45 @@ function decodePrbmV3( buffer, offset ) {
     const tintLen = dv.getUint32( p, true ); p += 4;
     const tintArr = u8.subarray( p, p + tintLen ); p += tintLen;
 
-    // Escape headers
-    const escCount = dv.getUint32( p, true ); p += 4;
-    const escGroupCount = dv.getUint32( p, true ); p += 4;
-    const escGroups = new Array( escGroupCount );
-    for ( let i = 0; i < escGroupCount; i ++ ) {
-        const mat = dv.getInt32( p, true ); p += 4;
-        const count = dv.getUint32( p, true ); p += 4;
-        escGroups[ i ] = { mat, count };
+    // Escape headers (v3: raw quads; v4: template instanced)
+    let escCount = 0;
+    let escGroupCount = 0;
+    let escGroups = null;
+    let tmplCount = 0;
+    let tmplPos = null, tmplUv = null, tmplNrm = null, tmplMat = null;
+    let instGroups = null, instCoordsStart = 0, instAo = null, instBl = null, instSl = null, instCol = null;
+
+    if ( version === 3 ) {
+        escCount = dv.getUint32( p, true ); p += 4;
+        escGroupCount = dv.getUint32( p, true ); p += 4;
+        escGroups = new Array( escGroupCount );
+        for ( let i = 0; i < escGroupCount; i ++ ) {
+            const mat = dv.getInt32( p, true ); p += 4;
+            const count = dv.getUint32( p, true ); p += 4;
+            escGroups[ i ] = { mat, count };
+        }
+    } else {
+        tmplCount = dv.getUint32( p, true ); p += 4;
+        escCount = dv.getUint32( p, true ); p += 4;
+        if ( tmplCount > 0 ) {
+            tmplPos = new Float32Array( buffer.slice( offset + p, offset + p + tmplCount * 48 ) ); p += tmplCount * 48;
+            tmplUv  = new Float32Array( buffer.slice( offset + p, offset + p + tmplCount * 32 ) ); p += tmplCount * 32;
+            tmplNrm = new Int8Array( buffer, offset + p, tmplCount * 3 ); p += tmplCount * 3;
+            tmplMat = new Int32Array( buffer.slice( offset + p, offset + p + tmplCount * 4 ) ); p += tmplCount * 4;
+            escGroupCount = dv.getUint32( p, true ); p += 4;
+            instGroups = new Array( escGroupCount );
+            for ( let i = 0; i < escGroupCount; i ++ ) {
+                const tid = dv.getUint32( p, true ); p += 4;
+                const count = dv.getUint32( p, true ); p += 4;
+                instGroups[ i ] = { tid, count };
+            }
+            const instCoordsLen = dv.getUint32( p, true ); p += 4;
+            instCoordsStart = p; p += instCoordsLen;
+            instAo  = u8.subarray( p, p + escCount * 4 ); p += escCount * 4;
+            instBl  = new Int8Array( buffer, offset + p, escCount ); p += escCount;
+            instSl  = new Int8Array( buffer, offset + p, escCount ); p += escCount;
+            instCol = u8.subarray( p, p + escCount * 3 ); p += escCount * 3;
+        }
     }
 
     const totalQuads = caCount + escCount;
@@ -524,8 +555,8 @@ function decodePrbmV3( buffer, offset ) {
         }
     }
 
-    // Copy Escape stream directly into remaining vertices
-    if ( escCount > 0 ) {
+    // Decode Escape stream (v3 raw quads or v4 template instanced)
+    if ( escCount > 0 && version === 3 ) {
         for ( let g = 0; g < escGroupCount; g ++ ) {
             const { mat, count } = escGroups[ g ];
             groups.push({ materialIndex: mat, start: outQ * 6, count: count * 6 });
@@ -547,6 +578,51 @@ function decodePrbmV3( buffer, offset ) {
         aoOut.set( new Uint8Array( buffer, offset + p, eAoLen ), dstBaseV ); p += eAoLen;
         blOut.set( new Int8Array( buffer, offset + p, eBlLen ), dstBaseV ); p += eBlLen;
         slOut.set( new Int8Array( buffer, offset + p, eSlLen ), dstBaseV ); p += eSlLen;
+    } else if ( escCount > 0 && version === 4 ) {
+        cp = instCoordsStart;
+        let ii = 0;
+        for ( let g = 0; g < escGroupCount; g ++ ) {
+            const { tid, count } = instGroups[ g ];
+            const mat = tmplMat[ tid ];
+            const nx = tmplNrm[ tid * 3 ], ny = tmplNrm[ tid * 3 + 1 ], nz = tmplNrm[ tid * 3 + 2 ];
+            const tp0 = tid * 12;
+            const tu0 = tid * 8;
+            groups.push({ materialIndex: mat, start: outQ * 6, count: count * 6 });
+
+            let by = 0, bz = 0, bx = 0;
+            for ( let k = 0; k < count; k ++ ) {
+                by += readSVarint();
+                bz += readSVarint();
+                bx += readSVarint();
+                const blv = instBl[ ii ];
+                const slv = instSl[ ii ];
+                const cr = instCol[ ii * 3 ], cg = instCol[ ii * 3 + 1 ], cb = instCol[ ii * 3 + 2 ];
+                const ao0 = ii * 4;
+                ii ++;
+
+                const baseV = outQ * 4;
+                for ( let v = 0; v < 4; v ++ ) {
+                    const vi = baseV + v;
+                    const po = vi * 3;
+                    posOut[ po ]     = tmplPos[ tp0 + v * 3 ]     + bx;
+                    posOut[ po + 1 ] = tmplPos[ tp0 + v * 3 + 1 ] + by;
+                    posOut[ po + 2 ] = tmplPos[ tp0 + v * 3 + 2 ] + bz;
+                    nrmOut[ po ]     = nx;
+                    nrmOut[ po + 1 ] = ny;
+                    nrmOut[ po + 2 ] = nz;
+                    colOut[ po ]     = cr;
+                    colOut[ po + 1 ] = cg;
+                    colOut[ po + 2 ] = cb;
+                    const uo = vi * 2;
+                    uvOut[ uo ]     = tmplUv[ tu0 + v * 2 ];
+                    uvOut[ uo + 1 ] = tmplUv[ tu0 + v * 2 + 1 ];
+                    aoOut[ vi ] = instAo[ ao0 + v ];
+                    blOut[ vi ] = blv;
+                    slOut[ vi ] = slv;
+                }
+                outQ ++;
+            }
+        }
     }
 
     const geometry = new BufferGeometry();

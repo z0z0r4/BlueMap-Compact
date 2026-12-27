@@ -47,7 +47,7 @@ public class PRBMWriter implements Closeable {
     //     1B AO (4x2b exact), 1B light, 1B flags (uvId|diagFlip|hasTint), tile RGB palette.
     //   - Escape stream: lossless 4-vertex implicit-quad layout (L1) for non-unit/angled/flagged quads.
     //   - Client decodes into unified 4-vert/quad TypedArrays + O(1) shared procedural index buffer.
-    private static final int FORMAT_VERSION = 3;
+    private static final int FORMAT_VERSION = 4;
     private static final int HEADER_BITS = 0b0_0_0_00111;
 
     // dir -> {planeAxis, uAxis, vAxis}
@@ -221,84 +221,185 @@ public class PRBMWriter implements Closeable {
         write4byteValue(tintBytes.length);
         out.write(tintBytes);
 
-        // --- Escape stream (L1 4-vertex implicit quads, sorted/grouped by materialIndex) ---
+        // --- Escape stream (L3: per-tile dynamic lossless float32 template instancing) ---
         if (escCount == 0) {
-            write4byteValue(0);
-            write4byteValue(0);
+            write4byteValue(0); // tmplCount
+            write4byteValue(0); // instCount
             return;
         }
 
-        // Preserve existing order within materialIndex (ArrayTileModel is already sorted by material)
-        List<int[]> escGroups = new ArrayList<>();
-        int lastMat = quads.materialIndex[escapeIdx[0]];
-        int gs = 0;
-        for (int i = 1; i < escCount; i++) {
-            int m = quads.materialIndex[escapeIdx[i]];
-            if (m != lastMat) {
-                escGroups.add(new int[] { lastMat, i - gs });
-                gs = i;
-                lastMat = m;
-            }
-        }
-        escGroups.add(new int[] { lastMat, escCount - gs });
+        // Group identical block-local (material, normal, local pos[12], uv[8]) quads into templates
+        List<float[]> tmplPosList = new ArrayList<>();
+        List<float[]> tmplUvList = new ArrayList<>();
+        List<byte[]> tmplNrmList = new ArrayList<>();
+        List<Integer> tmplMatList = new ArrayList<>();
+        Map<TemplateKey, Integer> tmplMap = new HashMap<>();
 
-        write4byteValue(escCount);
-        write4byteValue(escGroups.size());
-        byte[] egh = new byte[escGroups.size() * 8];
-        for (int i = 0; i < escGroups.size(); i++) {
-            int[] g = escGroups.get(i);
-            putIntLE(egh, i * 8, g[0]);
-            putIntLE(egh, i * 8 + 4, g[1]);
-        }
-        out.write(egh);
-
-        // Escape SoA attributes
-        byte[] ePos = new byte[escCount * 48];
-        byte[] eNrm = new byte[escCount * 12];
-        byte[] eCol = new byte[escCount * 12];
-        byte[] eUv  = new byte[escCount * 32];
-        byte[] eAo  = new byte[escCount * 4];
-        byte[] eBl  = new byte[escCount * 4];
-        byte[] eSl  = new byte[escCount * 4];
+        List<List<int[]>> instByTid = new ArrayList<>(); // each entry: {q, bx, by, bz}
 
         for (int i = 0; i < escCount; i++) {
             int q = escapeIdx[i];
             int qp = q * 12;
-            int ep = i * 48;
-            for (int k = 0; k < 12; k++) {
-                putIntLE(ePos, ep + k * 4, Float.floatToIntBits(quads.position[qp + k]));
-            }
             int qu = q * 8;
-            int eu = i * 32;
-            for (int k = 0; k < 8; k++) {
-                putIntLE(eUv, eu + k * 4, Float.floatToIntBits(quads.uv[qu + k]));
-            }
-            int qn = q * 3, en = i * 12;
-            byte nx = quads.normal[qn], ny = quads.normal[qn + 1], nz = quads.normal[qn + 2];
-            byte cr = quads.color[qn], cg = quads.color[qn + 1], cb = quads.color[qn + 2];
+            int qn = q * 3;
+
+            float cx = (quads.position[qp]     + quads.position[qp + 3] + quads.position[qp + 6] + quads.position[qp + 9])  * 0.25f;
+            float cy = (quads.position[qp + 1] + quads.position[qp + 4] + quads.position[qp + 7] + quads.position[qp + 10]) * 0.25f;
+            float cz = (quads.position[qp + 2] + quads.position[qp + 5] + quads.position[qp + 8] + quads.position[qp + 11]) * 0.25f;
+            int bx = (int) Math.floor(cx);
+            int by = (int) Math.floor(cy);
+            int bz = (int) Math.floor(cz);
+
+            int[] lposBits = new int[12];
+            float[] lpos = new float[12];
             for (int v = 0; v < 4; v++) {
-                eNrm[en + v * 3]     = nx;
-                eNrm[en + v * 3 + 1] = ny;
-                eNrm[en + v * 3 + 2] = nz;
-                eCol[en + v * 3]     = cr;
-                eCol[en + v * 3 + 1] = cg;
-                eCol[en + v * 3 + 2] = cb;
+                float lx = quads.position[qp + v * 3]     - bx;
+                float ly = quads.position[qp + v * 3 + 1] - by;
+                float lz = quads.position[qp + v * 3 + 2] - bz;
+                lpos[v * 3]     = lx;
+                lpos[v * 3 + 1] = ly;
+                lpos[v * 3 + 2] = lz;
+                // Key at 1e-4 block precision so IEEE-754 ULP drift from (lx_orig + bx) - bx
+                // across different (bx, by, bz) collapses identical models into 1 template.
+                lposBits[v * 3]     = Math.round(lx * 10000f);
+                lposBits[v * 3 + 1] = Math.round(ly * 10000f);
+                lposBits[v * 3 + 2] = Math.round(lz * 10000f);
             }
-            int qa = q * 4, ea = i * 4;
-            System.arraycopy(quads.ao, qa, eAo, ea, 4);
-            byte blv = quads.blocklight[q];
-            byte slv = quads.sunlight[q];
-            eBl[ea] = blv; eBl[ea + 1] = blv; eBl[ea + 2] = blv; eBl[ea + 3] = blv;
-            eSl[ea] = slv; eSl[ea + 1] = slv; eSl[ea + 2] = slv; eSl[ea + 3] = slv;
+
+            int[] uvBits = new int[8];
+            float[] uvCopy = new float[8];
+            for (int k = 0; k < 8; k++) {
+                float fv = quads.uv[qu + k];
+                uvCopy[k] = fv;
+                uvBits[k] = Float.floatToRawIntBits(fv);
+            }
+
+            int mat = quads.materialIndex[q];
+            byte nx = quads.normal[qn], ny = quads.normal[qn + 1], nz = quads.normal[qn + 2];
+            TemplateKey key = new TemplateKey(mat, nx, ny, nz, lposBits, uvBits);
+            Integer tid = tmplMap.get(key);
+            if (tid == null) {
+                tid = tmplPosList.size();
+                tmplMap.put(key, tid);
+                tmplPosList.add(lpos);
+                tmplUvList.add(uvCopy);
+                tmplNrmList.add(new byte[] { nx, ny, nz });
+                tmplMatList.add(mat);
+                instByTid.add(new ArrayList<>());
+            }
+            instByTid.get(tid).add(new int[] { q, bx, by, bz });
         }
 
-        out.write(ePos);
-        out.write(eNrm);
-        out.write(eCol);
-        out.write(eUv);
-        out.write(eAo);
-        out.write(eBl);
-        out.write(eSl);
+        int tmplCount = tmplPosList.size();
+        write4byteValue(tmplCount);
+        write4byteValue(escCount);
+
+        // Template definitions (SoA)
+        byte[] tPos = new byte[tmplCount * 48];
+        byte[] tUv  = new byte[tmplCount * 32];
+        byte[] tNrm = new byte[tmplCount * 3];
+        byte[] tMat = new byte[tmplCount * 4];
+        for (int t = 0; t < tmplCount; t++) {
+            float[] lp = tmplPosList.get(t);
+            int po = t * 48;
+            for (int k = 0; k < 12; k++) putIntLE(tPos, po + k * 4, Float.floatToRawIntBits(lp[k]));
+            float[] lu = tmplUvList.get(t);
+            int uo = t * 32;
+            for (int k = 0; k < 8; k++) putIntLE(tUv, uo + k * 4, Float.floatToRawIntBits(lu[k]));
+            byte[] ln = tmplNrmList.get(t);
+            int no = t * 3;
+            tNrm[no] = ln[0]; tNrm[no + 1] = ln[1]; tNrm[no + 2] = ln[2];
+            putIntLE(tMat, t * 4, tmplMatList.get(t));
+        }
+        out.write(tPos);
+        out.write(tUv);
+        out.write(tNrm);
+        out.write(tMat);
+
+        // Instance groups (grouped by tid, sorted by (by, bz, bx))
+        write4byteValue(tmplCount); // instGroupCount == tmplCount
+        byte[] igHdr = new byte[tmplCount * 8];
+        ByteArrayOutputStream instCoordsOut = new ByteArrayOutputStream(escCount * 4);
+        byte[] instAo  = new byte[escCount * 4];
+        byte[] instBl  = new byte[escCount];
+        byte[] instSl  = new byte[escCount];
+        byte[] instCol = new byte[escCount * 3];
+
+        int ii = 0;
+        for (int t = 0; t < tmplCount; t++) {
+            List<int[]> group = instByTid.get(t);
+            group.sort(Comparator
+                    .comparingInt((int[] a) -> a[2]) // by
+                    .thenComparingInt(a -> a[3])     // bz
+                    .thenComparingInt(a -> a[1]));   // bx
+            putIntLE(igHdr, t * 8, t);
+            putIntLE(igHdr, t * 8 + 4, group.size());
+
+            int prevBy = 0, prevBz = 0, prevBx = 0;
+            for (int[] inst : group) {
+                int q = inst[0], bx = inst[1], by = inst[2], bz = inst[3];
+                writeSVarint(instCoordsOut, by - prevBy);
+                writeSVarint(instCoordsOut, bz - prevBz);
+                writeSVarint(instCoordsOut, bx - prevBx);
+                prevBy = by; prevBz = bz; prevBx = bx;
+
+                System.arraycopy(quads.ao, q * 4, instAo, ii * 4, 4);
+                instBl[ii] = quads.blocklight[q];
+                instSl[ii] = quads.sunlight[q];
+                int qn = q * 3, co = ii * 3;
+                instCol[co]     = quads.color[qn];
+                instCol[co + 1] = quads.color[qn + 1];
+                instCol[co + 2] = quads.color[qn + 2];
+                ii++;
+            }
+        }
+        out.write(igHdr);
+        byte[] instCoordsBytes = instCoordsOut.toByteArray();
+        write4byteValue(instCoordsBytes.length);
+        out.write(instCoordsBytes);
+        out.write(instAo);
+        out.write(instBl);
+        out.write(instSl);
+        out.write(instCol);
+    }
+
+    private static final class TemplateKey {
+        final int mat;
+        final byte nx, ny, nz;
+        final int[] posBits;
+        final int[] uvBits;
+        final int hash;
+
+        TemplateKey(int mat, byte nx, byte ny, byte nz, int[] posBits, int[] uvBits) {
+            this.mat = mat;
+            this.nx = nx;
+            this.ny = ny;
+            this.nz = nz;
+            this.posBits = posBits;
+            this.uvBits = uvBits;
+            int h = mat;
+            h = 31 * h + nx;
+            h = 31 * h + ny;
+            h = 31 * h + nz;
+            h = 31 * h + Arrays.hashCode(posBits);
+            h = 31 * h + Arrays.hashCode(uvBits);
+            this.hash = h;
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof TemplateKey that)) return false;
+            return hash == that.hash && mat == that.mat &&
+                   nx == that.nx && ny == that.ny && nz == that.nz &&
+                   Arrays.equals(posBits, that.posBits) &&
+                   Arrays.equals(uvBits, that.uvBits);
+        }
     }
 
     @Override
