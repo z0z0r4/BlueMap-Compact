@@ -39,10 +39,11 @@ public class FileConfig extends StorageConfig {
 
     private Path root = Path.of("bluemap", "web", "maps");
     private String compression = Compression.GZIP.getKey().getFormatted();
+    private int compressionLevel = Compression.DEFAULT_ZSTD_LEVEL;
     private boolean atomic = true;
 
     public Compression getCompression() throws ConfigurationException {
-        return parseKey(Compression.REGISTRY, compression, "compression");
+        return parseKey(Compression.REGISTRY, compression, "compression").withLevel(compressionLevel);
     }
 
     @Override

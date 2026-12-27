@@ -20,6 +20,7 @@ dependencies {
         exclude ( group = "org.jspecify", module = "jspecify" )
     }
     api ( libs.lz4 )
+    api ( libs.zstd.jni )
 }
 
 tasks.register("zipResourceExtensions", type = Zip::class) {

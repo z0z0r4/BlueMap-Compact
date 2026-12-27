@@ -32,6 +32,13 @@ ${ShaderChunk.logdepthbuf_pars_vertex}
 const vec2 lightDirection = normalize(vec2(1.0, 0.5));
 
 uniform float distance;
+uniform float randomOffset;
+
+float bmHashToFloat(int x, int z, int seed) {
+    // Matches ResourceModelRenderer.hashToFloat(x, z, seed)
+    int hash = x * 73428767 ^ z * 4382893 ^ seed * 457;
+    return float((hash * (hash + 456149)) & 0x00ffffff) / float(0x01000000);
+}
 
 attribute float ao;
 attribute float sunlight;
@@ -49,6 +56,12 @@ varying float vBlocklight;
 void main() {
     vPosition = position;
     vec4 worldPos = modelMatrix * vec4(vPosition, 1);
+    if (randomOffset > 0.5) {
+        int bx = int(floor(worldPos.x));
+        int bz = int(floor(worldPos.z));
+        worldPos.x += (bmHashToFloat(bx, bz, 123984) - 0.5) * 0.75;
+        worldPos.z += (bmHashToFloat(bx, bz, 345542) - 0.5) * 0.75;
+    }
     vWorldPosition = worldPos.xyz;
     vNormal = normal;
     vUv = uv;
@@ -64,7 +77,7 @@ void main() {
         vAo *= 1.0 - max(0.0, -vNormal.y) * 0.6 * distFac;
     }
 
-    gl_Position = projectionMatrix * (viewMatrix * modelMatrix * vec4(position, 1));
+    gl_Position = projectionMatrix * (viewMatrix * worldPos);
 
     ${ShaderChunk.logdepthbuf_vertex}
 }

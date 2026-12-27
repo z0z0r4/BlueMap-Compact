@@ -130,12 +130,10 @@ public class ResourceModelRenderer implements BlockRenderer {
         if (variant.isTransformed())
             blockModel.transform(variant.getTransformMatrix());
 
-        //random offset
-        if (block.getProperties().isRandomOffset()){
-            float dx = (hashToFloat(block.getX(), block.getZ(), 123984) - 0.5f) * 0.75f;
-            float dz = (hashToFloat(block.getX(), block.getZ(), 345542) - 0.5f) * 0.75f;
-            blockModel.translate(dx, 0, dz);
-        }
+        // Random plant offset is intentionally NOT baked into vertex positions so exported
+        // models remain canonical and highly compressible; the webapp restores the exact same
+        // deterministic hashToFloat(x, z, seed) offset on the GPU.
+        // See: HiresVertexShader.js
 
     }
 
