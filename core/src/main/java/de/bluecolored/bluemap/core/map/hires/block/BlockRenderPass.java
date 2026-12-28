@@ -56,49 +56,63 @@ public class BlockRenderPass implements RenderPass {
         Color columnColor = new Color(), blockColor = new Color();
         BlockNeighborhood block = new BlockNeighborhood(new Block(world, 0, 0, 0), resourcePack, renderSettings, world.getDimensionType());
 
+        int minX = modelMin.getX(), maxX = modelMax.getX();
+        int minZ = modelMin.getZ(), maxZ = modelMax.getZ();
+        int minChunkX = minX >> 4, maxChunkX = maxX >> 4;
+        int minChunkZ = minZ >> 4, maxChunkZ = maxZ >> 4;
+
         int x, y, z;
-        for (x = modelMin.getX(); x <= modelMax.getX(); x++) {
-            for (z = modelMin.getZ(); z <= modelMax.getZ(); z++) {
+        for (int chunkX = minChunkX; chunkX <= maxChunkX; chunkX++) {
+            int cxMin = Math.max(minX, chunkX << 4);
+            int cxMax = Math.min(maxX, (chunkX << 4) + 15);
+            for (int chunkZ = minChunkZ; chunkZ <= maxChunkZ; chunkZ++) {
+                int czMin = Math.max(minZ, chunkZ << 4);
+                int czMax = Math.min(maxZ, (chunkZ << 4) + 15);
+                Chunk chunk = world.getChunk(chunkX, chunkZ);
 
-                maxHeight = Integer.MIN_VALUE;
-                topBlockLight = 0;
+                for (x = cxMin; x <= cxMax; x++) {
+                    for (z = czMin; z <= czMax; z++) {
 
-                columnColor.set(0, 0, 0, 0, true);
+                        maxHeight = Integer.MIN_VALUE;
+                        topBlockLight = 0;
 
-                if (renderSettings.isInsideRenderBoundaries(x, z)) {
-                    Chunk chunk = world.getChunkAtBlock(x, z);
-                    minY = Math.max(modelMin.getY(), chunk.getMinY(x, z));
-                    maxY = Math.min(modelMax.getY(), chunk.getMaxY(x, z));
+                        columnColor.set(0, 0, 0, 0, true);
 
-                    for (y = maxY; y >= minY; y--) {
-                        block.set(x, y, z);
-                        if (!block.isInsideRenderBounds()) continue;
+                        if (renderSettings.isInsideRenderBoundaries(x, z)) {
+                            minY = Math.max(modelMin.getY(), chunk.getMinY(x, z));
+                            maxY = Math.min(modelMax.getY(), chunk.getMaxY(x, z));
 
-                        model.initialize();
+                            for (y = maxY; y >= minY; y--) {
+                                block.set(x, y, z);
+                                if (!block.isInsideRenderBounds()) continue;
 
-                        blockRenderer.render(block, model, blockColor);
+                                model.initialize();
 
-                        //update topBlockLight
-                        topBlockLight = Math.max(topBlockLight, block.getBlockLightLevel() * (1 - columnColor.a));
+                                blockRenderer.render(block, model, blockColor);
 
-                        // move block-model to correct position
-                        model.translate(x - modelAnchor.getX(), y - modelAnchor.getY(), z - modelAnchor.getZ());
+                                //update topBlockLight
+                                topBlockLight = Math.max(topBlockLight, block.getBlockLightLevel() * (1 - columnColor.a));
 
-                        //update color and height (only if not 100% translucent)
-                        if (blockColor.a > 0) {
-                            if (maxHeight < y) maxHeight = y;
-                            columnColor.underlay(blockColor.premultiplied());
+                                // move block-model to correct position
+                                model.translate(x - modelAnchor.getX(), y - modelAnchor.getY(), z - modelAnchor.getZ());
+
+                                //update color and height (only if not 100% translucent)
+                                if (blockColor.a > 0) {
+                                    if (maxHeight < y) maxHeight = y;
+                                    columnColor.underlay(blockColor.premultiplied());
+                                }
+
+                                if (renderSettings.isRenderTopOnly() && blockColor.a > 0.999 && block.getProperties().isCulling())
+                                    break;
+                            }
                         }
 
-                        if (renderSettings.isRenderTopOnly() && blockColor.a > 0.999 && block.getProperties().isCulling())
-                            break;
+                        if (maxHeight == Integer.MIN_VALUE)
+                            maxHeight = 0;
+
+                        tileMetaConsumer.set(x, z, columnColor, maxHeight, (int) topBlockLight);
                     }
                 }
-
-                if (maxHeight == Integer.MIN_VALUE)
-                    maxHeight = 0;
-
-                tileMetaConsumer.set(x, z, columnColor, maxHeight, (int) topBlockLight);
             }
         }
     }

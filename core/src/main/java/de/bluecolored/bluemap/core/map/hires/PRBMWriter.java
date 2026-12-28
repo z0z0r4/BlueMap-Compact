@@ -25,6 +25,7 @@
 package de.bluecolored.bluemap.core.map.hires;
 
 import de.bluecolored.bluemap.core.resources.pack.resourcepack.blockstate.VariantSet;
+import de.bluecolored.bluemap.core.util.MergeSort;
 import de.bluecolored.bluemap.core.util.math.VectorM3f;
 import de.bluecolored.bluemap.core.util.stream.CountingOutputStream;
 
@@ -32,17 +33,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
 
 @SuppressWarnings("unused")
 public class PRBMWriter implements Closeable {
 
-    // PRBM v4 (self-contained per tile, Voxel-Column + Folded sig_dict):
+    // PRBM v4 (self-contained per tile, Voxel-Column + Folded sig_dict, zero-object hot path):
     //   - Header (16 bytes):
     //       u8 version=4, u8 modeFlags, u16 palCount (LE),
     //       u32 totalQuads (LE), u32 voxelCount (LE), u32 sigCount (LE)
@@ -53,9 +49,7 @@ public class PRBMWriter implements Closeable {
     //   - Voxels sorted by (bz, bx, by); (bx, by, bz) encoded ONCE per occupied voxel!
     //   - Per-tile sig_dict folds Class-A (dir, uvId, diagFlip, randYRot4, mat, hasTint)
     //     + Escape (tid, hasTint) + 1-bit exact Java isOccluder flag (0 separate ca_flags stream!).
-    //   - Fixes matchAxisDir so -128 signed-byte normals (-X/-Y/-Z) promote to Class A.
-    //   - Preserves sunlight 0x10 randomOffset in Escape tmplFlags bit 2 (immune to light quant).
-    //   - Elides Escape template normals whenever identical to planar cross product (v1-v0)x(v2-v0).
+    //   - Primitive open-addressed hash tables & flat arrays eliminate per-quad/per-voxel GC churn.
     private static final int FORMAT_VERSION = 4;
     private static final int MODE_CLIENT_AO = 0x01;
     private static final int MODE_COMPACT_LIGHT_COLOR = 0x02;
@@ -93,6 +87,35 @@ public class PRBMWriter implements Closeable {
     private final CountingOutputStream out;
     private final boolean clientAo;
 
+    // Primitive palette (max 256 entries, index 0 = implicit white 0xFFFFFF)
+    private final int[] palRgb = new int[256];
+    private final int[] palBuckets = new int[512];
+    private int palSize;
+
+    // Primitive Escape template table
+    private int tmplCap, tmplCount;
+    private float[] tPosF, tUvF;
+    private int[] tPosKey, tUvKey, tMat;
+    private byte[] tNrm, tFlags;
+    private int[] tmplBuckets;
+    private final int[] scratchPosKey = new int[12];
+    private final int[] scratchUvKey = new int[8];
+    private final float[] scratchPosF = new float[12];
+
+    // Primitive voxel hash table (open-addressed, singly-linked quad lists)
+    private int vCap, vCount;
+    private int[] vHashBuckets;
+    private long[] vKeys;
+    private int[] vBx, vBy, vBz, vHead;
+    private byte[] vOcc;
+
+    // Primitive sig_dict table
+    private int sigCap, sigCount, sigPoolSize;
+    private int[] sigBuckets;
+    private int[] sigPool;
+    private int[] sigPoolOff, sigCaLen, sigEscLen, sigHash;
+    private byte[] sigOcc;
+
     public PRBMWriter(OutputStream out) {
         this(out, true);
     }
@@ -109,45 +132,87 @@ public class PRBMWriter implements Closeable {
     public void write(ArrayTileModel model, int anchorX, int anchorZ) throws IOException {
         QuadData quads = buildQuads(model);
         boolean compactLC = clientAo;
+        int quadCount = quads.quadCount;
 
-        // Shared RGB palette: index 0 is always implicit white (255, 255, 255)
-        List<Integer> palette = new ArrayList<>();
-        palette.add(0xFFFFFF);
-        Map<Integer, Integer> paletteMap = new HashMap<>();
-        paletteMap.put(0xFFFFFF, 0);
+        // Init primitive palette
+        palSize = 1;
+        palRgb[0] = 0xFFFFFF;
+        Arrays.fill(palBuckets, -1);
+        palBuckets[mixInt(0xFFFFFF) & 511] = 0;
 
-        // Voxel bucket map keyed by packed (bx, by, bz)
-        Map<Long, VoxelBucket> voxelMap = new HashMap<>(Math.max(16, quads.quadCount / 2));
+        // Init primitive voxel table
+        int initVCap = nextPow2(Math.max(16, quadCount / 2 + 8));
+        vCap = initVCap;
+        vCount = 0;
+        vHashBuckets = new int[vCap * 2];
+        Arrays.fill(vHashBuckets, -1);
+        vKeys = new long[vCap];
+        vBx = new int[vCap];
+        vBy = new int[vCap];
+        vBz = new int[vCap];
+        vHead = new int[vCap];
+        vOcc = new byte[vCap];
 
-        // Escape template table
-        List<float[]> tmplPosList = new ArrayList<>();
-        List<float[]> tmplUvList = new ArrayList<>();
-        List<byte[]> tmplNrmList = new ArrayList<>();
-        List<Integer> tmplMatList = new ArrayList<>();
-        List<Integer> tmplFlagsList = new ArrayList<>();
-        Map<TemplateKey, Integer> tmplMap = new HashMap<>();
-        boolean canQuantTmpl = compactLC;
+        // Init primitive template table
+        tmplCap = 64;
+        tmplCount = 0;
+        tPosF = new float[tmplCap * 12];
+        tUvF = new float[tmplCap * 8];
+        tPosKey = new int[tmplCap * 12];
+        tUvKey = new int[tmplCap * 8];
+        tMat = new int[tmplCap];
+        tNrm = new byte[tmplCap * 3];
+        tFlags = new byte[tmplCap];
+        tmplBuckets = new int[tmplCap * 2];
+        Arrays.fill(tmplBuckets, -1);
+
+        // Per-quad primitive arrays (0 heap objects per quad!)
+        int[] qNext = new int[quadCount];
+        int[] qMatOrTid = new int[quadCount];
+        int[] qFlag = new int[quadCount]; // >= 0: Class A dirAndFlags; -1: Escape
+        int[] qColorIdx = new int[quadCount];
+        byte[] qLight = new byte[quadCount];
+        byte[] qAoByte = clientAo ? null : new byte[quadCount];
+
+        int[] tmpAo = new int[1];
+        int[] tmpMappedUv = new int[8];
         VectorM3f pNorm = new VectorM3f(0, 0, 0);
-
+        boolean canQuantTmpl = compactLC;
         int totalCa = 0;
         int totalEsc = 0;
 
-        for (int q = 0; q < quads.quadCount; q++) {
-            ClassAQuad ca = tryClassifyClassA(quads, q, anchorX, anchorZ, palette, paletteMap, compactLC);
-            if (ca != null) {
-                long key = packVoxelKey(ca.bx, ca.by, ca.bz);
-                VoxelBucket vb = voxelMap.get(key);
-                if (vb == null) {
-                    vb = new VoxelBucket(ca.bx, ca.by, ca.bz);
-                    voxelMap.put(key, vb);
-                }
-                if (ca.occluder) vb.occluder = true;
-                vb.addCa(ca);
+        for (int q = 0; q < quadCount; q++) {
+            int caDF = tryClassifyClassA(quads, q, anchorX, anchorZ, compactLC, tmpMappedUv, tmpAo, pNorm);
+            if (caDF >= 0) {
+                // pNorm repurposed? No, use tmpMappedUv[0..2] for (bx, by, bz)
+                int bx = tmpMappedUv[0], by = tmpMappedUv[1], bz = tmpMappedUv[2];
+                int qn = q * 3;
+                int cidx = getOrAddPaletteColor(
+                        quads.color[qn] & 0xFF,
+                        quads.color[qn + 1] & 0xFF,
+                        quads.color[qn + 2] & 0xFF,
+                        compactLC
+                );
+                int sl = quads.sunlight[q] & 0x0F;
+                int bl = quads.blocklight[q] & 0x0F;
+                int qSl = compactLC ? (sl >> 1) : sl;
+                int qBl = compactLC ? (bl >> 1) : bl;
+
+                qMatOrTid[q] = quads.materialIndex[q];
+                qFlag[q] = caDF;
+                qColorIdx[q] = cidx;
+                qLight[q] = (byte) ((qSl << 4) | qBl);
+                if (!clientAo) qAoByte[q] = (byte) tmpAo[0];
+
+                int vIdx = findOrAddVoxel(bx, by, bz);
+                if (quads.occluder[q]) vOcc[vIdx] = 1;
+                qNext[q] = vHead[vIdx];
+                vHead[vIdx] = q;
                 totalCa++;
                 continue;
             }
 
-            // Escape quad -> deduplicated local template grouped into owning voxel (bx, by, bz)
+            // Escape quad -> deduplicated local template (0 allocations!)
             int qp = q * 12;
             int qu = q * 8;
             int qn = q * 3;
@@ -158,29 +223,25 @@ public class PRBMWriter implements Closeable {
             int by = (int) Math.floor(cy);
             int bz = (int) Math.floor(cz);
 
-            int[] lposBits = new int[12];
-            float[] lpos = new float[12];
+            float posScale = compactLC ? 256f : 10000f;
             for (int v = 0; v < 4; v++) {
-                float lx = quads.position[qp + v * 3] - bx;
-                float ly = quads.position[qp + v * 3 + 1] - by;
-                float lz = quads.position[qp + v * 3 + 2] - bz;
-                lpos[v * 3] = lx;
-                lpos[v * 3 + 1] = ly;
-                lpos[v * 3 + 2] = lz;
-                lposBits[v * 3] = Math.round(lx * (compactLC ? 256f : 10000f));
-                lposBits[v * 3 + 1] = Math.round(ly * (compactLC ? 256f : 10000f));
-                lposBits[v * 3 + 2] = Math.round(lz * (compactLC ? 256f : 10000f));
+                int o = v * 3;
+                float lx = quads.position[qp + o] - bx;
+                float ly = quads.position[qp + o + 1] - by;
+                float lz = quads.position[qp + o + 2] - bz;
+                scratchPosF[o] = lx;
+                scratchPosF[o + 1] = ly;
+                scratchPosF[o + 2] = lz;
+                scratchPosKey[o] = Math.round(lx * posScale);
+                scratchPosKey[o + 1] = Math.round(ly * posScale);
+                scratchPosKey[o + 2] = Math.round(lz * posScale);
                 if (canQuantTmpl && (Math.abs(lx) > 127.0f || Math.abs(ly) > 127.0f || Math.abs(lz) > 127.0f)) {
                     canQuantTmpl = false;
                 }
             }
-
-            int[] uvBits = new int[8];
-            float[] uvCopy = new float[8];
             for (int k = 0; k < 8; k++) {
                 float fv = quads.uv[qu + k];
-                uvCopy[k] = fv;
-                uvBits[k] = compactLC ? Math.round(fv * 4096f) : Float.floatToRawIntBits(fv);
+                scratchUvKey[k] = compactLC ? Math.round(fv * 4096f) : Float.floatToRawIntBits(fv);
                 if (canQuantTmpl && Math.abs(fv) > 7.99f) {
                     canQuantTmpl = false;
                 }
@@ -190,51 +251,27 @@ public class PRBMWriter implements Closeable {
             byte nx = quads.normal[qn], ny = quads.normal[qn + 1], nz = quads.normal[qn + 2];
             boolean isOcc = quads.occluder[q];
             boolean isRandOff = ((quads.sunlight[q] & 0x10) != 0);
-            int tFlags = (isOcc ? 0x02 : 0) | (isRandOff ? 0x04 : 0);
+            int tf = (isOcc ? 0x02 : 0) | (isRandOff ? 0x04 : 0);
 
-            TemplateKey tkey = new TemplateKey(mat, tFlags, nx, ny, nz, lposBits, uvBits);
-            Integer tid = tmplMap.get(tkey);
-            if (tid == null) {
-                calculateSurfaceNormal(
-                        lpos[0], lpos[1], lpos[2],
-                        lpos[3], lpos[4], lpos[5],
-                        lpos[6], lpos[7], lpos[8],
-                        pNorm
-                );
-                byte pnx = (byte) (pNorm.x * 0x80 - 0.5);
-                byte pny = (byte) (pNorm.y * 0x80 - 0.5);
-                byte pnz = (byte) (pNorm.z * 0x80 - 0.5);
-                if (pnx != nx || pny != ny || pnz != nz) tFlags |= 0x01;
-
-                tid = tmplPosList.size();
-                tmplMap.put(tkey, tid);
-                tmplPosList.add(lpos);
-                tmplUvList.add(uvCopy);
-                tmplNrmList.add(new byte[]{nx, ny, nz});
-                tmplMatList.add(mat);
-                tmplFlagsList.add(tFlags);
-            }
+            int tid = findOrAddTemplate(mat, tf, nx, ny, nz, scratchPosF, quads.uv, qu, scratchPosKey, scratchUvKey, pNorm);
 
             int cidx = getOrAddPaletteColor(
                     quads.color[qn] & 0xFF,
                     quads.color[qn + 1] & 0xFF,
                     quads.color[qn + 2] & 0xFF,
-                    compactLC, palette, paletteMap
+                    compactLC
             );
             int sl = quads.sunlight[q] & 0x0F;
             int bl = quads.blocklight[q] & 0x0F;
-            int lightByte = compactLC ? (((sl >> 1) << 4) | (bl >> 1)) : ((sl << 4) | bl);
+            qMatOrTid[q] = tid;
+            qFlag[q] = -1;
+            qColorIdx[q] = cidx;
+            qLight[q] = (byte) (compactLC ? (((sl >> 1) << 4) | (bl >> 1)) : ((sl << 4) | bl));
 
-            long key = packVoxelKey(bx, by, bz);
-            VoxelBucket vb = voxelMap.get(key);
-            if (vb == null) {
-                vb = new VoxelBucket(bx, by, bz);
-                voxelMap.put(key, vb);
-            }
-            if (isOcc) vb.occluder = true;
-            int qa = q * 4;
-            vb.addEsc(new EscInstance(tid, lightByte, cidx,
-                    quads.ao[qa], quads.ao[qa + 1], quads.ao[qa + 2], quads.ao[qa + 3]));
+            int vIdx = findOrAddVoxel(bx, by, bz);
+            if (isOcc) vOcc[vIdx] = 1;
+            qNext[q] = vHead[vIdx];
+            vHead[vIdx] = q;
             totalEsc++;
         }
 
@@ -242,19 +279,40 @@ public class PRBMWriter implements Closeable {
             canQuantTmpl = false;
         }
 
-        // Sort occupied voxels in (bz, bx, by) column order!
-        List<VoxelBucket> voxels = new ArrayList<>(voxelMap.values());
-        voxels.sort(Comparator
-                .comparingInt((VoxelBucket v) -> v.bz)
-                .thenComparingInt(v -> v.bx)
-                .thenComparingInt(v -> v.by));
+        // Sort occupied voxel indices in (bz, bx, by) column order using primitive MergeSort
+        int[] vOrder = new int[vCount];
+        int[] vOrderSupport = new int[vCount];
+        for (int i = 0; i < vCount; i++) {
+            vOrder[i] = i;
+            vOrderSupport[i] = i;
+        }
+        if (vCount > 1) {
+            MergeSort.mergeSortInt(vOrder, 0, vCount, this::compareVoxels, vOrderSupport);
+        }
 
-        // Build per-tile folded sig_dict & voxel streams
-        Map<SigKey, Integer> sigMap = new HashMap<>();
-        List<SigKey> sigList = new ArrayList<>();
+        // Init primitive sig_dict
+        sigCap = Math.max(64, Math.min(vCount, 512));
+        sigCap = nextPow2(sigCap);
+        sigCount = 0;
+        sigPoolSize = 0;
+        sigBuckets = new int[sigCap * 2];
+        Arrays.fill(sigBuckets, -1);
+        sigPool = new int[sigCap * 8];
+        sigPoolOff = new int[sigCap];
+        sigCaLen = new int[sigCap];
+        sigEscLen = new int[sigCap];
+        sigHash = new int[sigCap];
+        sigOcc = new byte[sigCap];
 
-        ByteArrayOutputStream colCoordsOut = new ByteArrayOutputStream(voxels.size() * 4);
-        ByteArrayOutputStream sigIdsOut = new ByteArrayOutputStream(voxels.size() * 2);
+        // Reusable per-voxel scratch buffers
+        int[] caQScr = new int[32];
+        int[] caDfScr = new int[32];
+        int[] caMatTScr = new int[32];
+        int[] escQScr = new int[32];
+        int[] escTidTScr = new int[32];
+
+        ByteArrayOutputStream colCoordsOut = new ByteArrayOutputStream(vCount * 4);
+        ByteArrayOutputStream sigIdsOut = new ByteArrayOutputStream(vCount * 2);
         byte[] lightBuf = new byte[totalCa + totalEsc];
         ByteArrayOutputStream tintOut = new ByteArrayOutputStream((totalCa + totalEsc) / 4);
         byte[] caAoBuf = clientAo ? null : new byte[totalCa];
@@ -264,71 +322,102 @@ public class PRBMWriter implements Closeable {
         boolean hasPrevXz = false;
         int li = 0, cai = 0, eai = 0;
 
-        for (VoxelBucket vb : voxels) {
-            if (!hasPrevXz || vb.bx != px || vb.bz != pz) {
-                writeSVarint(colCoordsOut, vb.bz - pz);
-                writeSVarint(colCoordsOut, vb.bx - px);
-                writeSVarint(colCoordsOut, vb.by - py);
-                pz = vb.bz;
-                px = vb.bx;
-                py = vb.by;
+        for (int oi = 0; oi < vCount; oi++) {
+            int vi = vOrder[oi];
+            int bx = vBx[vi], by = vBy[vi], bz = vBz[vi];
+            if (!hasPrevXz || bx != px || bz != pz) {
+                writeSVarint(colCoordsOut, bz - pz);
+                writeSVarint(colCoordsOut, bx - px);
+                writeSVarint(colCoordsOut, by - py);
+                pz = bz;
+                px = bx;
+                py = by;
                 hasPrevXz = true;
             } else {
                 writeSVarint(colCoordsOut, 0);
                 writeSVarint(colCoordsOut, 0);
-                writeSVarint(colCoordsOut, vb.by - py);
-                py = vb.by;
+                writeSVarint(colCoordsOut, by - py);
+                py = by;
             }
 
-            // Canonicalize intra-voxel ordering so identical voxels always share 1 sigId
-            int caLen = vb.ca != null ? vb.ca.size() : 0;
-            int escLen = vb.esc != null ? vb.esc.size() : 0;
-            if (caLen > 1) {
-                vb.ca.sort(Comparator
-                        .comparingInt((ClassAQuad c) -> c.dirAndFlags)
-                        .thenComparingInt(c -> c.mat)
-                        .thenComparingInt(c -> c.colorIdx != 0 ? 1 : 0));
-            }
-            if (escLen > 1) {
-                vb.esc.sort(Comparator
-                        .comparingInt((EscInstance e) -> e.tid)
-                        .thenComparingInt(e -> e.colorIdx != 0 ? 1 : 0));
+            // Collect voxel's quads from linked list
+            int caLen = 0, escLen = 0;
+            for (int q = vHead[vi]; q != -1; q = qNext[q]) {
+                int fl = qFlag[q];
+                int hasTint = (qColorIdx[q] != 0) ? 1 : 0;
+                if (fl >= 0) {
+                    if (caLen == caQScr.length) {
+                        int nc = caLen * 2;
+                        caQScr = Arrays.copyOf(caQScr, nc);
+                        caDfScr = Arrays.copyOf(caDfScr, nc);
+                        caMatTScr = Arrays.copyOf(caMatTScr, nc);
+                    }
+                    caQScr[caLen] = q;
+                    caDfScr[caLen] = fl;
+                    caMatTScr[caLen] = (qMatOrTid[q] << 1) | hasTint;
+                    caLen++;
+                } else {
+                    if (escLen == escQScr.length) {
+                        int nc = escLen * 2;
+                        escQScr = Arrays.copyOf(escQScr, nc);
+                        escTidTScr = Arrays.copyOf(escTidTScr, nc);
+                    }
+                    escQScr[escLen] = q;
+                    escTidTScr[escLen] = (qMatOrTid[q] << 1) | hasTint;
+                    escLen++;
+                }
             }
 
-            int[] caSig = new int[caLen * 2];
+            // Canonical insertion sort (tiny n: typically 1..4)
+            for (int i = 1; i < caLen; i++) {
+                int df = caDfScr[i], mt = caMatTScr[i], qq = caQScr[i];
+                int j = i - 1;
+                while (j >= 0 && compareCa(caDfScr[j], caMatTScr[j], df, mt) > 0) {
+                    caDfScr[j + 1] = caDfScr[j];
+                    caMatTScr[j + 1] = caMatTScr[j];
+                    caQScr[j + 1] = caQScr[j];
+                    j--;
+                }
+                caDfScr[j + 1] = df;
+                caMatTScr[j + 1] = mt;
+                caQScr[j + 1] = qq;
+            }
+            for (int i = 1; i < escLen; i++) {
+                int tt = escTidTScr[i], qq = escQScr[i];
+                int j = i - 1;
+                while (j >= 0 && compareEsc(escTidTScr[j], tt) > 0) {
+                    escTidTScr[j + 1] = escTidTScr[j];
+                    escQScr[j + 1] = escQScr[j];
+                    j--;
+                }
+                escTidTScr[j + 1] = tt;
+                escQScr[j + 1] = qq;
+            }
+
+            // Emit per-face / per-instance streams in exact canonical order
             for (int i = 0; i < caLen; i++) {
-                ClassAQuad c = vb.ca.get(i);
-                int hasTint = (c.colorIdx != 0) ? 1 : 0;
-                caSig[i * 2] = c.dirAndFlags;
-                caSig[i * 2 + 1] = (c.mat << 1) | hasTint;
-                lightBuf[li++] = (byte) c.lightByte;
-                if (hasTint != 0) tintOut.write(c.colorIdx & 0xFF);
-                if (!clientAo) caAoBuf[cai++] = (byte) c.aoByte;
+                int q = caQScr[i];
+                lightBuf[li++] = qLight[q];
+                int ci = qColorIdx[q];
+                if (ci != 0) tintOut.write(ci & 0xFF);
+                if (!clientAo) caAoBuf[cai++] = qAoByte[q];
             }
-
-            int[] escSig = new int[escLen];
             for (int i = 0; i < escLen; i++) {
-                EscInstance e = vb.esc.get(i);
-                int hasTint = (e.colorIdx != 0) ? 1 : 0;
-                escSig[i] = (e.tid << 1) | hasTint;
-                lightBuf[li++] = (byte) e.lightByte;
-                if (hasTint != 0) tintOut.write(e.colorIdx & 0xFF);
+                int q = escQScr[i];
+                lightBuf[li++] = qLight[q];
+                int ci = qColorIdx[q];
+                if (ci != 0) tintOut.write(ci & 0xFF);
                 if (!clientAo) {
-                    escAoBuf[eai * 4] = e.ao0;
-                    escAoBuf[eai * 4 + 1] = e.ao1;
-                    escAoBuf[eai * 4 + 2] = e.ao2;
-                    escAoBuf[eai * 4 + 3] = e.ao3;
+                    int qa = q * 4;
+                    escAoBuf[eai * 4] = quads.ao[qa];
+                    escAoBuf[eai * 4 + 1] = quads.ao[qa + 1];
+                    escAoBuf[eai * 4 + 2] = quads.ao[qa + 2];
+                    escAoBuf[eai * 4 + 3] = quads.ao[qa + 3];
                     eai++;
                 }
             }
 
-            SigKey sk = new SigKey(vb.occluder, caSig, escSig);
-            Integer sid = sigMap.get(sk);
-            if (sid == null) {
-                sid = sigList.size();
-                sigMap.put(sk, sid);
-                sigList.add(sk);
-            }
+            int sid = findOrAddSig(vOcc[vi], caLen, escLen, caDfScr, caMatTScr, escTidTScr);
             writeUVarint(sigIdsOut, sid);
         }
 
@@ -342,16 +431,16 @@ public class PRBMWriter implements Closeable {
         // --- Header (16 bytes) ---
         out.write(FORMAT_VERSION);
         out.write(modeFlags);
-        write2byteValue(palette.size());
+        write2byteValue(palSize);
         write4byteValue(totalQuads);
-        write4byteValue(voxels.size());
-        write4byteValue(sigList.size());
+        write4byteValue(vCount);
+        write4byteValue(sigCount);
 
         // --- Palette ---
-        if (palette.size() > 1) {
-            byte[] palBuf = new byte[(palette.size() - 1) * 3];
-            for (int i = 1; i < palette.size(); i++) {
-                int rgb = palette.get(i);
+        if (palSize > 1) {
+            byte[] palBuf = new byte[(palSize - 1) * 3];
+            for (int i = 1; i < palSize; i++) {
+                int rgb = palRgb[i];
                 int o = (i - 1) * 3;
                 palBuf[o] = (byte) ((rgb >> 16) & 0xFF);
                 palBuf[o + 1] = (byte) ((rgb >> 8) & 0xFF);
@@ -361,54 +450,46 @@ public class PRBMWriter implements Closeable {
         }
 
         // --- Escape Templates ---
-        int tmplCount = tmplPosList.size();
         write4byteValue(tmplCount);
         if (tmplCount > 0) {
-            byte[] tFlagsArr = new byte[tmplCount];
             byte[] tMatArr = new byte[tmplCount * 4];
             ByteArrayOutputStream expNrmOut = new ByteArrayOutputStream(tmplCount * 3);
             int expNrmCount = 0;
             for (int t = 0; t < tmplCount; t++) {
-                int tf = tmplFlagsList.get(t);
-                tFlagsArr[t] = (byte) tf;
-                putIntLE(tMatArr, t * 4, tmplMatList.get(t));
-                if ((tf & 0x01) != 0) {
-                    byte[] ln = tmplNrmList.get(t);
-                    expNrmOut.write(ln[0]);
-                    expNrmOut.write(ln[1]);
-                    expNrmOut.write(ln[2]);
+                putIntLE(tMatArr, t * 4, tMat[t]);
+                if ((tFlags[t] & 0x01) != 0) {
+                    int no = t * 3;
+                    expNrmOut.write(tNrm[no]);
+                    expNrmOut.write(tNrm[no + 1]);
+                    expNrmOut.write(tNrm[no + 2]);
                     expNrmCount++;
                 }
             }
-            out.write(tFlagsArr);
+            out.write(tFlags, 0, tmplCount);
             out.write(tMatArr);
 
             if (canQuantTmpl) {
                 byte[] tPosQ = new byte[tmplCount * 24];
                 byte[] tUvQ = new byte[tmplCount * 16];
                 for (int t = 0; t < tmplCount; t++) {
-                    float[] lp = tmplPosList.get(t);
-                    int po = t * 24;
-                    for (int k = 0; k < 12; k++) putShortLE(tPosQ, po + k * 2, Math.round(lp[k] * 256f));
-                    float[] lu = tmplUvList.get(t);
-                    int uo = t * 16;
-                    for (int k = 0; k < 8; k++) putShortLE(tUvQ, uo + k * 2, Math.round(lu[k] * 4096f));
+                    int pSrc = t * 12, pDst = t * 24;
+                    for (int k = 0; k < 12; k++) putShortLE(tPosQ, pDst + k * 2, Math.round(tPosF[pSrc + k] * 256f));
+                    int uSrc = t * 8, uDst = t * 16;
+                    for (int k = 0; k < 8; k++) putShortLE(tUvQ, uDst + k * 2, Math.round(tUvF[uSrc + k] * 4096f));
                 }
                 out.write(tPosQ);
                 out.write(tUvQ);
             } else {
-                byte[] tPosF = new byte[tmplCount * 48];
-                byte[] tUvF = new byte[tmplCount * 32];
+                byte[] tPosOut = new byte[tmplCount * 48];
+                byte[] tUvOut = new byte[tmplCount * 32];
                 for (int t = 0; t < tmplCount; t++) {
-                    float[] lp = tmplPosList.get(t);
-                    int po = t * 48;
-                    for (int k = 0; k < 12; k++) putIntLE(tPosF, po + k * 4, Float.floatToRawIntBits(lp[k]));
-                    float[] lu = tmplUvList.get(t);
-                    int uo = t * 32;
-                    for (int k = 0; k < 8; k++) putIntLE(tUvF, uo + k * 4, Float.floatToRawIntBits(lu[k]));
+                    int pSrc = t * 12, pDst = t * 48;
+                    for (int k = 0; k < 12; k++) putIntLE(tPosOut, pDst + k * 4, Float.floatToRawIntBits(tPosF[pSrc + k]));
+                    int uSrc = t * 8, uDst = t * 32;
+                    for (int k = 0; k < 8; k++) putIntLE(tUvOut, uDst + k * 4, Float.floatToRawIntBits(tUvF[uSrc + k]));
                 }
-                out.write(tPosF);
-                out.write(tUvF);
+                out.write(tPosOut);
+                out.write(tUvOut);
             }
 
             write4byteValue(expNrmCount);
@@ -418,22 +499,24 @@ public class PRBMWriter implements Closeable {
         }
 
         // --- sig_dict ---
-        ByteArrayOutputStream sigDictOut = new ByteArrayOutputStream(sigList.size() * 8);
-        for (SigKey sk : sigList) {
-            int caLen = sk.caSig.length / 2;
-            int escLen = sk.escSig.length;
+        ByteArrayOutputStream sigDictOut = new ByteArrayOutputStream(sigCount * 8);
+        for (int s = 0; s < sigCount; s++) {
+            int caLen = sigCaLen[s];
+            int escLen = sigEscLen[s];
+            int off = sigPoolOff[s];
             int hdr = Math.min(caLen, 15);
             if (escLen > 0) hdr |= 0x10;
-            if (sk.occluder) hdr |= 0x20;
+            if (sigOcc[s] != 0) hdr |= 0x20;
             sigDictOut.write(hdr);
             if (caLen >= 15) writeUVarint(sigDictOut, caLen);
             if (escLen > 0) writeUVarint(sigDictOut, escLen);
             for (int i = 0; i < caLen; i++) {
-                sigDictOut.write(sk.caSig[i * 2] & 0xFF);
-                writeUVarint(sigDictOut, sk.caSig[i * 2 + 1]);
+                sigDictOut.write(sigPool[off + i * 2] & 0xFF);
+                writeUVarint(sigDictOut, sigPool[off + i * 2 + 1]);
             }
+            int eOff = off + caLen * 2;
             for (int i = 0; i < escLen; i++) {
-                writeUVarint(sigDictOut, sk.escSig[i]);
+                writeUVarint(sigDictOut, sigPool[eOff + i]);
             }
         }
         byte[] sigDictBytes = sigDictOut.toByteArray();
@@ -463,14 +546,29 @@ public class PRBMWriter implements Closeable {
         }
     }
 
-    private static long packVoxelKey(int bx, int by, int bz) {
-        return ((long) (bx & 0x1FFFFF))
-                | (((long) (bz & 0x1FFFFF)) << 21)
-                | (((long) (by & 0x3FFFFF)) << 42);
+    private int compareVoxels(int a, int b) {
+        int c = Integer.compare(vBz[a], vBz[b]);
+        if (c != 0) return c;
+        c = Integer.compare(vBx[a], vBx[b]);
+        if (c != 0) return c;
+        return Integer.compare(vBy[a], vBy[b]);
     }
 
-    private static int getOrAddPaletteColor(int r, int g, int b, boolean compactLC,
-                                            List<Integer> palette, Map<Integer, Integer> paletteMap) {
+    private static int compareCa(int df1, int mt1, int df2, int mt2) {
+        if (df1 != df2) return Integer.compare(df1, df2);
+        int m1 = mt1 >>> 1, m2 = mt2 >>> 1;
+        if (m1 != m2) return Integer.compare(m1, m2);
+        return Integer.compare(mt1 & 1, mt2 & 1);
+    }
+
+    private static int compareEsc(int tt1, int tt2) {
+        int t1 = tt1 >>> 1, t2 = tt2 >>> 1;
+        if (t1 != t2) return Integer.compare(t1, t2);
+        return Integer.compare(tt1 & 1, tt2 & 1);
+    }
+
+    // --- Primitive palette ---
+    private int getOrAddPaletteColor(int r, int g, int b, boolean compactLC) {
         if (compactLC) {
             r &= 0xFC;
             g &= 0xFC;
@@ -478,19 +576,23 @@ public class PRBMWriter implements Closeable {
             if (r == 0xFC && g == 0xFC && b == 0xFC) return 0;
         }
         int rgb = (r << 16) | (g << 8) | b;
-        Integer idx = paletteMap.get(rgb);
-        if (idx != null) return idx;
-        if (palette.size() < 256) {
-            idx = palette.size();
-            palette.add(rgb);
-            paletteMap.put(rgb, idx);
+        int slot = mixInt(rgb) & 511;
+        while (true) {
+            int idx = palBuckets[slot];
+            if (idx == -1) break;
+            if (palRgb[idx] == rgb) return idx;
+            slot = (slot + 1) & 511;
+        }
+        if (palSize < 256) {
+            int idx = palSize++;
+            palRgb[idx] = rgb;
+            palBuckets[slot] = idx;
             return idx;
         }
-        // Fallback: closest palette entry (only triggered if a tile has >255 distinct tints)
         int best = 0;
         int bestDist = Integer.MAX_VALUE;
-        for (int i = 0; i < palette.size(); i++) {
-            int p = palette.get(i);
+        for (int i = 0; i < palSize; i++) {
+            int p = palRgb[i];
             int dr = r - ((p >> 16) & 0xFF);
             int dg = g - ((p >> 8) & 0xFF);
             int db = b - (p & 0xFF);
@@ -503,117 +605,264 @@ public class PRBMWriter implements Closeable {
         return best;
     }
 
-    private static final class VoxelBucket {
-        final int bx, by, bz;
-        boolean occluder;
-        List<ClassAQuad> ca;
-        List<EscInstance> esc;
-
-        VoxelBucket(int bx, int by, int bz) {
-            this.bx = bx;
-            this.by = by;
-            this.bz = bz;
+    // --- Primitive voxel hash table ---
+    private int findOrAddVoxel(int bx, int by, int bz) {
+        long key = ((long) (bx & 0x1FFFFF))
+                | (((long) (bz & 0x1FFFFF)) << 21)
+                | (((long) (by & 0x3FFFFF)) << 42);
+        int mask = vHashBuckets.length - 1;
+        int slot = mixLong(key) & mask;
+        while (true) {
+            int idx = vHashBuckets[slot];
+            if (idx == -1) break;
+            if (vKeys[idx] == key) return idx;
+            slot = (slot + 1) & mask;
         }
-
-        void addCa(ClassAQuad q) {
-            if (ca == null) ca = new ArrayList<>(4);
-            ca.add(q);
+        if (vCount >= vCap) {
+            growVoxels();
+            mask = vHashBuckets.length - 1;
+            slot = mixLong(key) & mask;
+            while (vHashBuckets[slot] != -1) slot = (slot + 1) & mask;
         }
-
-        void addEsc(EscInstance e) {
-            if (esc == null) esc = new ArrayList<>(2);
-            esc.add(e);
-        }
+        int idx = vCount++;
+        vKeys[idx] = key;
+        vBx[idx] = bx;
+        vBy[idx] = by;
+        vBz[idx] = bz;
+        vHead[idx] = -1;
+        vOcc[idx] = 0;
+        vHashBuckets[slot] = idx;
+        return idx;
     }
 
-    private static final class EscInstance {
-        final int tid;
-        final int lightByte;
-        final int colorIdx;
-        final byte ao0, ao1, ao2, ao3;
-
-        EscInstance(int tid, int lightByte, int colorIdx, byte ao0, byte ao1, byte ao2, byte ao3) {
-            this.tid = tid;
-            this.lightByte = lightByte;
-            this.colorIdx = colorIdx;
-            this.ao0 = ao0;
-            this.ao1 = ao1;
-            this.ao2 = ao2;
-            this.ao3 = ao3;
+    private void growVoxels() {
+        int newCap = vCap * 2;
+        vKeys = Arrays.copyOf(vKeys, newCap);
+        vBx = Arrays.copyOf(vBx, newCap);
+        vBy = Arrays.copyOf(vBy, newCap);
+        vBz = Arrays.copyOf(vBz, newCap);
+        vHead = Arrays.copyOf(vHead, newCap);
+        vOcc = Arrays.copyOf(vOcc, newCap);
+        int newMask = newCap * 2 - 1;
+        int[] nb = new int[newCap * 2];
+        Arrays.fill(nb, -1);
+        for (int i = 0; i < vCount; i++) {
+            int s = mixLong(vKeys[i]) & newMask;
+            while (nb[s] != -1) s = (s + 1) & newMask;
+            nb[s] = i;
         }
+        vHashBuckets = nb;
+        vCap = newCap;
     }
 
-    private static final class SigKey {
-        final boolean occluder;
-        final int[] caSig;
-        final int[] escSig;
-        final int hash;
+    // --- Primitive template hash table ---
+    private int findOrAddTemplate(int mat, int tf, byte nx, byte ny, byte nz,
+                                  float[] posF, float[] uvSrc, int uvOff,
+                                  int[] posKey, int[] uvKey, VectorM3f pNorm) {
+        int h = mat;
+        h = 31 * h + tf;
+        h = 31 * h + nx;
+        h = 31 * h + ny;
+        h = 31 * h + nz;
+        for (int k = 0; k < 12; k++) h = 31 * h + posKey[k];
+        for (int k = 0; k < 8; k++) h = 31 * h + uvKey[k];
 
-        SigKey(boolean occluder, int[] caSig, int[] escSig) {
-            this.occluder = occluder;
-            this.caSig = caSig;
-            this.escSig = escSig;
-            int h = occluder ? 1 : 0;
-            h = 31 * h + Arrays.hashCode(caSig);
-            h = 31 * h + Arrays.hashCode(escSig);
-            this.hash = h;
+        int mask = tmplBuckets.length - 1;
+        int slot = mixInt(h) & mask;
+        while (true) {
+            int t = tmplBuckets[slot];
+            if (t == -1) break;
+            if (tMat[t] == mat && (tFlags[t] & 0x06) == tf) {
+                int no = t * 3;
+                if (tNrm[no] == nx && tNrm[no + 1] == ny && tNrm[no + 2] == nz
+                        && eqSlice(tPosKey, t * 12, posKey, 12)
+                        && eqSlice(tUvKey, t * 8, uvKey, 8)) {
+                    return t;
+                }
+            }
+            slot = (slot + 1) & mask;
         }
 
-        @Override
-        public int hashCode() {
-            return hash;
+        if (tmplCount >= tmplCap) {
+            growTemplates();
+            mask = tmplBuckets.length - 1;
+            slot = mixInt(h) & mask;
+            while (tmplBuckets[slot] != -1) slot = (slot + 1) & mask;
         }
 
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof SigKey that)) return false;
-            return hash == that.hash && occluder == that.occluder &&
-                    Arrays.equals(caSig, that.caSig) &&
-                    Arrays.equals(escSig, that.escSig);
-        }
+        calculateSurfaceNormal(
+                posF[0], posF[1], posF[2],
+                posF[3], posF[4], posF[5],
+                posF[6], posF[7], posF[8],
+                pNorm
+        );
+        byte pnx = (byte) (pNorm.x * 0x80 - 0.5);
+        byte pny = (byte) (pNorm.y * 0x80 - 0.5);
+        byte pnz = (byte) (pNorm.z * 0x80 - 0.5);
+        if (pnx != nx || pny != ny || pnz != nz) tf |= 0x01;
+
+        int tid = tmplCount++;
+        tMat[tid] = mat;
+        tFlags[tid] = (byte) tf;
+        int no = tid * 3;
+        tNrm[no] = nx;
+        tNrm[no + 1] = ny;
+        tNrm[no + 2] = nz;
+        System.arraycopy(posF, 0, tPosF, tid * 12, 12);
+        System.arraycopy(uvSrc, uvOff, tUvF, tid * 8, 8);
+        System.arraycopy(posKey, 0, tPosKey, tid * 12, 12);
+        System.arraycopy(uvKey, 0, tUvKey, tid * 8, 8);
+        tmplBuckets[slot] = tid;
+        return tid;
     }
 
-    private static final class TemplateKey {
-        final int mat;
-        final int tFlags;
-        final byte nx, ny, nz;
-        final int[] posBits;
-        final int[] uvBits;
-        final int hash;
+    private void growTemplates() {
+        int newCap = tmplCap * 2;
+        tPosF = Arrays.copyOf(tPosF, newCap * 12);
+        tUvF = Arrays.copyOf(tUvF, newCap * 8);
+        tPosKey = Arrays.copyOf(tPosKey, newCap * 12);
+        tUvKey = Arrays.copyOf(tUvKey, newCap * 8);
+        tMat = Arrays.copyOf(tMat, newCap);
+        tNrm = Arrays.copyOf(tNrm, newCap * 3);
+        tFlags = Arrays.copyOf(tFlags, newCap);
+        int newMask = newCap * 2 - 1;
+        int[] nb = new int[newCap * 2];
+        Arrays.fill(nb, -1);
+        for (int t = 0; t < tmplCount; t++) {
+            int h = tMat[t];
+            h = 31 * h + (tFlags[t] & 0x06);
+            int no = t * 3;
+            h = 31 * h + tNrm[no];
+            h = 31 * h + tNrm[no + 1];
+            h = 31 * h + tNrm[no + 2];
+            int po = t * 12;
+            for (int k = 0; k < 12; k++) h = 31 * h + tPosKey[po + k];
+            int uo = t * 8;
+            for (int k = 0; k < 8; k++) h = 31 * h + tUvKey[uo + k];
+            int s = mixInt(h) & newMask;
+            while (nb[s] != -1) s = (s + 1) & newMask;
+            nb[s] = t;
+        }
+        tmplBuckets = nb;
+        tmplCap = newCap;
+    }
 
-        TemplateKey(int mat, int tFlags, byte nx, byte ny, byte nz, int[] posBits, int[] uvBits) {
-            this.mat = mat;
-            this.tFlags = tFlags;
-            this.nx = nx;
-            this.ny = ny;
-            this.nz = nz;
-            this.posBits = posBits;
-            this.uvBits = uvBits;
-            int h = mat;
-            h = 31 * h + tFlags;
-            h = 31 * h + nx;
-            h = 31 * h + ny;
-            h = 31 * h + nz;
-            h = 31 * h + Arrays.hashCode(posBits);
-            h = 31 * h + Arrays.hashCode(uvBits);
-            this.hash = h;
+    // --- Primitive sig_dict hash table ---
+    private int findOrAddSig(byte occ, int caLen, int escLen, int[] caDf, int[] caMatT, int[] escTidT) {
+        int h = occ;
+        h = 31 * h + caLen;
+        h = 31 * h + escLen;
+        for (int i = 0; i < caLen; i++) {
+            h = 31 * h + caDf[i];
+            h = 31 * h + caMatT[i];
+        }
+        for (int i = 0; i < escLen; i++) {
+            h = 31 * h + escTidT[i];
         }
 
-        @Override
-        public int hashCode() {
-            return hash;
+        int mask = sigBuckets.length - 1;
+        int slot = mixInt(h) & mask;
+        while (true) {
+            int s = sigBuckets[slot];
+            if (s == -1) break;
+            if (sigHash[s] == h && sigOcc[s] == occ && sigCaLen[s] == caLen && sigEscLen[s] == escLen) {
+                int off = sigPoolOff[s];
+                boolean eq = true;
+                for (int i = 0; i < caLen; i++) {
+                    if (sigPool[off + i * 2] != caDf[i] || sigPool[off + i * 2 + 1] != caMatT[i]) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) {
+                    int eOff = off + caLen * 2;
+                    for (int i = 0; i < escLen; i++) {
+                        if (sigPool[eOff + i] != escTidT[i]) {
+                            eq = false;
+                            break;
+                        }
+                    }
+                }
+                if (eq) return s;
+            }
+            slot = (slot + 1) & mask;
         }
 
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (!(o instanceof TemplateKey that)) return false;
-            return hash == that.hash && mat == that.mat && tFlags == that.tFlags &&
-                    nx == that.nx && ny == that.ny && nz == that.nz &&
-                    Arrays.equals(posBits, that.posBits) &&
-                    Arrays.equals(uvBits, that.uvBits);
+        if (sigCount >= sigCap) {
+            growSigs();
+            mask = sigBuckets.length - 1;
+            slot = mixInt(h) & mask;
+            while (sigBuckets[slot] != -1) slot = (slot + 1) & mask;
         }
+        int needed = caLen * 2 + escLen;
+        if (sigPoolSize + needed > sigPool.length) {
+            int newLen = Math.max(sigPool.length * 2, sigPoolSize + needed);
+            sigPool = Arrays.copyOf(sigPool, newLen);
+        }
+
+        int sid = sigCount++;
+        int off = sigPoolSize;
+        for (int i = 0; i < caLen; i++) {
+            sigPool[sigPoolSize++] = caDf[i];
+            sigPool[sigPoolSize++] = caMatT[i];
+        }
+        for (int i = 0; i < escLen; i++) {
+            sigPool[sigPoolSize++] = escTidT[i];
+        }
+        sigPoolOff[sid] = off;
+        sigCaLen[sid] = caLen;
+        sigEscLen[sid] = escLen;
+        sigHash[sid] = h;
+        sigOcc[sid] = occ;
+        sigBuckets[slot] = sid;
+        return sid;
+    }
+
+    private void growSigs() {
+        int newCap = sigCap * 2;
+        sigPoolOff = Arrays.copyOf(sigPoolOff, newCap);
+        sigCaLen = Arrays.copyOf(sigCaLen, newCap);
+        sigEscLen = Arrays.copyOf(sigEscLen, newCap);
+        sigHash = Arrays.copyOf(sigHash, newCap);
+        sigOcc = Arrays.copyOf(sigOcc, newCap);
+        int newMask = newCap * 2 - 1;
+        int[] nb = new int[newCap * 2];
+        Arrays.fill(nb, -1);
+        for (int s = 0; s < sigCount; s++) {
+            int slot = mixInt(sigHash[s]) & newMask;
+            while (nb[slot] != -1) slot = (slot + 1) & newMask;
+            nb[slot] = s;
+        }
+        sigBuckets = nb;
+        sigCap = newCap;
+    }
+
+    private static boolean eqSlice(int[] arr, int off, int[] other, int len) {
+        for (int i = 0; i < len; i++) {
+            if (arr[off + i] != other[i]) return false;
+        }
+        return true;
+    }
+
+    private static int mixInt(int x) {
+        x = ((x >>> 16) ^ x) * 0x45d9f3b;
+        x = ((x >>> 16) ^ x) * 0x45d9f3b;
+        return (x >>> 16) ^ x;
+    }
+
+    private static int mixLong(long x) {
+        x ^= (x >>> 33);
+        x *= 0xff51afd7ed558ccdL;
+        x ^= (x >>> 33);
+        x *= 0xc4ceb9fe1a85ec53L;
+        x ^= (x >>> 33);
+        return (int) x;
+    }
+
+    private static int nextPow2(int v) {
+        int n = 1;
+        while (n < v) n <<= 1;
+        return n;
     }
 
     @Override
@@ -621,47 +870,24 @@ public class PRBMWriter implements Closeable {
         out.close();
     }
 
-    private static final class ClassAQuad {
-        final int bx, by, bz;
-        final int dirAndFlags; // bits 0..2: dir, 3..5: uvId, 6: diagFlip, 7: randYRot4
-        final int mat;
-        final int aoByte;
-        final int lightByte;
-        final int colorIdx;
-        final boolean occluder;
-
-        ClassAQuad(int bx, int by, int bz, int dirAndFlags, int mat,
-                   int aoByte, int lightByte, int colorIdx, boolean occluder) {
-            this.bx = bx;
-            this.by = by;
-            this.bz = bz;
-            this.dirAndFlags = dirAndFlags;
-            this.mat = mat;
-            this.aoByte = aoByte;
-            this.lightByte = lightByte;
-            this.colorIdx = colorIdx;
-            this.occluder = occluder;
-        }
-    }
-
-    private static ClassAQuad tryClassifyClassA(QuadData quads, int q, int anchorX, int anchorZ,
-                                                List<Integer> palette, Map<Integer, Integer> paletteMap,
-                                                boolean compactLC) {
+    // Returns dirAndFlags (>= 0) on Class A match, writing (bx, by, bz) to outUv[0..2] and aoByte to outAo[0].
+    private static int tryClassifyClassA(QuadData quads, int q, int anchorX, int anchorZ,
+                                         boolean compactLC, int[] mappedUv, int[] outAo, VectorM3f unused) {
         int qp = q * 12;
         if (quads.position[qp + 6] == quads.position[qp + 9] &&
                 quads.position[qp + 7] == quads.position[qp + 10] &&
                 quads.position[qp + 8] == quads.position[qp + 11]) {
-            return null;
+            return -1;
         }
 
         int sl = quads.sunlight[q] & 0xFF;
         int bl = quads.blocklight[q] & 0xFF;
-        if (sl > 15 || bl > 15) return null;
+        if (sl > 15 || bl > 15) return -1;
 
         int qn = q * 3;
         byte nx = quads.normal[qn], ny = quads.normal[qn + 1], nz = quads.normal[qn + 2];
         int dir = matchAxisDir(nx, ny, nz);
-        if (dir < 0) return null;
+        if (dir < 0) return -1;
 
         int ac = AXIS_MAP[dir][0];
         int au = AXIS_MAP[dir][1];
@@ -674,14 +900,14 @@ public class PRBMWriter implements Closeable {
             float cp = quads.position[qp + k * 3 + ac];
             float cu = quads.position[qp + k * 3 + au];
             float cv = quads.position[qp + k * 3 + av];
-            if (Math.abs(cp - p0) > 1e-4f) return null;
+            if (Math.abs(cp - p0) > 1e-4f) return -1;
             if (cu < uMin) uMin = cu;
             if (cu > uMax) uMax = cu;
             if (cv < vMin) vMin = cv;
             if (cv > vMax) vMax = cv;
         }
-        if (!isIntGrid(p0) || !isIntGrid(uMin) || !isIntGrid(vMin)) return null;
-        if (Math.abs((uMax - uMin) - 1.0f) > 1e-4f || Math.abs((vMax - vMin) - 1.0f) > 1e-4f) return null;
+        if (!isIntGrid(p0) || !isIntGrid(uMin) || !isIntGrid(vMin)) return -1;
+        if (Math.abs((uMax - uMin) - 1.0f) > 1e-4f || Math.abs((vMax - vMin) - 1.0f) > 1e-4f) return -1;
 
         int plane = Math.round(p0);
         int u0 = Math.round(uMin);
@@ -697,7 +923,7 @@ public class PRBMWriter implements Closeable {
                 break;
             }
         }
-        if (startShift < 0) return null;
+        if (startShift < 0) return -1;
 
         for (int k = 0; k < 4; k++) {
             int expectedU = baseCorners[(startShift + k) & 3][0];
@@ -705,7 +931,7 @@ public class PRBMWriter implements Closeable {
             float actualU = quads.position[qp + k * 3 + au] - uMin;
             float actualV = quads.position[qp + k * 3 + av] - vMin;
             if (Math.abs(actualU - expectedU) > 1e-4f || Math.abs(actualV - expectedV) > 1e-4f) {
-                return null;
+                return -1;
             }
         }
 
@@ -715,56 +941,47 @@ public class PRBMWriter implements Closeable {
 
         int qa = q * 4;
         int qu = q * 8;
-        int[] mappedUv = new int[8];
         int aoByte = 0;
         for (int m = 0; m < 4; m++) {
             int srcK = (m + (4 - emitOffset)) & 3;
             int aoVal = quads.ao[qa + srcK] & 0xFF;
             int ao2 = aoTo2Bits(aoVal);
-            if (ao2 < 0) return null;
+            if (ao2 < 0) return -1;
             aoByte |= (ao2 << (m * 2));
 
             float fu = quads.uv[qu + srcK * 2];
             float fv = quads.uv[qu + srcK * 2 + 1];
-            if (!isIntGrid(fu) || !isIntGrid(fv)) return null;
+            if (!isIntGrid(fu) || !isIntGrid(fv)) return -1;
             int iu = Math.round(fu), iv = Math.round(fv);
-            if ((iu != 0 && iu != 1) || (iv != 0 && iv != 1)) return null;
+            if ((iu != 0 && iu != 1) || (iv != 0 && iv != 1)) return -1;
             mappedUv[m * 2] = iu;
             mappedUv[m * 2 + 1] = iv;
         }
 
         int uvId = matchUvMap8(mappedUv);
-        if (uvId < 0) return null;
+        if (uvId < 0) return -1;
 
-        // Owning voxel coordinates (bx, by, bz)
-        int[] cell = new int[3];
-        cell[ac] = ((dir & 1) == 0) ? (plane - 1) : plane;
-        cell[au] = u0;
-        cell[av] = v0;
-        int bx = cell[0], by = cell[1], bz = cell[2];
+        // Compute owning voxel (bx, by, bz) and return in mappedUv[0..2]
+        int c0 = 0, c1 = 0, c2 = 0;
+        int pc = ((dir & 1) == 0) ? (plane - 1) : plane;
+        if (ac == 0) c0 = pc; else if (ac == 1) c1 = pc; else c2 = pc;
+        if (au == 0) c0 = u0; else if (au == 1) c1 = u0; else c2 = u0;
+        if (av == 0) c0 = v0; else if (av == 1) c1 = v0; else c2 = v0;
+        mappedUv[0] = c0;
+        mappedUv[1] = c1;
+        mappedUv[2] = c2;
+        outAo[0] = aoByte;
 
         // A2: Unbake VariantSet equal-weight pure Y-rot on +Y/-Y faces
         int randYRot4Bit = 0;
         if (compactLC && quads.randomYRot4[q] && (dir == 2 || dir == 3)) {
-            int rot = VariantSet.yRotStep(anchorX + bx, by, anchorZ + bz);
+            int rot = VariantSet.yRotStep(anchorX + c0, c1, anchorZ + c2);
             int uvRot = (dir == 2) ? ((uvId - rot) & 3) : ((uvId + rot) & 3);
             uvId = (uvId & 4) | uvRot;
             randYRot4Bit = 1;
         }
 
-        int dirAndFlags = (dir & 0x07) | ((uvId & 0x07) << 3) | ((diagFlip & 0x01) << 6) | (randYRot4Bit << 7);
-
-        int cidx = getOrAddPaletteColor(
-                quads.color[qn] & 0xFF,
-                quads.color[qn + 1] & 0xFF,
-                quads.color[qn + 2] & 0xFF,
-                compactLC, palette, paletteMap
-        );
-
-        int qSl = compactLC ? ((sl & 0x0F) >> 1) : (sl & 0x0F);
-        int qBl = compactLC ? ((bl & 0x0F) >> 1) : (bl & 0x0F);
-        int lightByte = (qSl << 4) | qBl;
-        return new ClassAQuad(bx, by, bz, dirAndFlags, quads.materialIndex[q], aoByte, lightByte, cidx, quads.occluder[q]);
+        return (dir & 0x07) | ((uvId & 0x07) << 3) | ((diagFlip & 0x01) << 6) | (randYRot4Bit << 7);
     }
 
     private static int matchAxisDir(byte nx, byte ny, byte nz) {

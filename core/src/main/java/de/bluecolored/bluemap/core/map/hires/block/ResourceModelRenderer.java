@@ -313,9 +313,9 @@ public class ResourceModelRenderer implements BlockRenderer {
         tileModel.setSunlight(face1, encodedSunLight);
         tileModel.setSunlight(face2, encodedSunLight);
 
-        // ######## AO
+        // ######## AO (skipped when hires-client-ao=true: PRBM v4 omits wire AO & reconstructs on client)
         float ao0 = 1f, ao1 = 1f, ao2 = 1f, ao3 = 1f;
-        if (modelResource.isAmbientocclusion()){
+        if (!renderSettings.isHiresClientAo() && modelResource.isAmbientocclusion()){
             ao0 = testAo(c0, faceDir);
             ao1 = testAo(c1, faceDir);
             ao2 = testAo(c2, faceDir);

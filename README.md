@@ -11,7 +11,7 @@
   - **`hires-client-ao: true`** (default in `map.conf`): omits wire AO (reconstructed on the client via flat open-addressed `Int32Array` occluder hash set), deterministically derives quad AO diagonal (`diagFlip`), uses compact `i16` template coords + 3-bit light + 6-bit tint. Set `hires-client-ao: false` for lossless AO, `f32` templates, 4-bit light, and 8-bit RGB.
   - **Auto `VariantSet` Y-rot unbaking**: detects equal-weight pure Y-axis `[0, 90, 180, 270]` `VariantSet`s with zero hardcoded block names and restores exact `Math.imul` `hashToFloat(wx, wy, wz)` UV rotation in `PRBMLoader.js`.
   - **Deterministic `isRandomOffset()` plant jitter**: preserved in Escape `tmplFlags` bit 2 (`0x04`) and restored via `Math.imul` in `PRBMLoader.js`.
-  - **`hires-tile-size: 128`** default in `map.conf` (`ArrayTileModel.MAX_CAPACITY = 8,000,000`, dead `model.sort()` removed in `HiresModelManager.java`, `(tileSize / 32)^2` scaling in `--estimate` / `--benchmark-sample`).
+  - **`hires-tile-size: 128`** default in `map.conf` (`ArrayTileModel.MAX_CAPACITY = 8,000,000`, dead `model.sort()` removed in `HiresModelManager.java`, chunk-local `16×16` iteration in `BlockRenderPass.java`, zero-allocation primitive `PRBMWriter.java`, `(tileSize / 32)^2` scaling in `--estimate` / `--benchmark-sample`). Recommended JVM heap: **`-Xmx8G+`** for `hires-tile-size: 128` multi-threaded CLI renders (or set `hires-tile-size: 64` on low-RAM / small-world setups).
   - Backwards compatible with upstream PRBM `v1` and `v2`.
 - **`LowresFormat.REGISTRY`**: Pluggable lowres tile image format API mirroring `Compression.REGISTRY` (built-in pure-Java `bluemap:png`; addons register formats like lossless WebP).
 - **`activity-mask` (`02-feat-activity-mask`)**: Standalone parallel `long[16]` region-bitmap precondition (`InhabitedTime`, POI/player activity) to render full 3D hires only around active areas.
@@ -38,10 +38,15 @@ java -jar bluemap-cli-compact.jar -c config --estimate --benchmark-sample 16
 | World / Config | Files | Hires Logical (`KiB/32t`) | vs Old `v4` `32×32` | 4KB Disk Hires | vs Old `4K` | Render s |
 |---|---:|---:|---:|---:|---:|---:|
 | **`world-fixture` old `v4` `32×32`** | 1,024 | `6.86 MiB` (`6.86`) | — | `8.82 MiB` | — | 162 s |
-| **`world-fixture` `v4` `128×128` lossless** (`client-ao=false`) | 64 | `5.30 MiB` (`5.30`) | **-22.7%** (`1.29×`) | `5.43 MiB` | **-38.4%** (`1.62×`) | 172 s |
-| **`world-fixture` `v4` `128×128` compact** (`client-ao=true`) | 64 | **`3.21 MiB` (`3.21`)** | **`-53.2%` (`2.14×`)** | **`3.33 MiB`** | **`-62.2%` (`2.65×`)** | 167 s |
+| **`world-fixture` `v4-fast` `32×32`** (`-Xmx6g`) | 1,024 | `3.91 MiB` (`3.91`) | -43.0% (`1.75×`) | `5.66 MiB` | -35.8% (`1.56×`) | **96 s** |
+| **`world-fixture` `v4-fast` `64×64`** (`-Xmx6g`) | 256 | `3.48 MiB` (`3.48`) | -49.3% (`1.97×`) | `3.99 MiB` | -54.8% (`2.21×`) | 101 s |
+| **`world-fixture` `v4-fast` `128×128` lossless** | 64 | `5.30 MiB` (`5.30`) | -22.7% (`1.29×`) | `5.43 MiB` | -38.4% (`1.62×`) | 172 s |
+| **`world-fixture` `v4-fast` `128×128` compact** | 64 | **`3.21 MiB` (`3.21`)** | **`-53.2%` (`2.14×`)** | **`3.33 MiB`** | **`-62.2%` (`2.65×`)** | 150 s |
+| **`PCLS 1024×1024` `v4-fast` `128×128`** (`-Xmx8g`) | **49** | **`4.05 MiB` (`5.29`)** | — | **`4.16 MiB`** | — | **96 s** |
 | **`PCLS 2000×2000` old `v4` `32×32`** | 4,096 | `38.80 MiB` (`9.70`) | — | `46.60 MiB` | — | 427 s |
-| **`PCLS 2000×2000` `v4` `128×128` compact** (`client-ao=true`) | 256 | **`17.56 MiB` (`4.39`)** | **`-54.7%` (`2.21×`)** | **`18.08 MiB`** | **`-61.2%` (`2.58×`)** | 623 s |
+| **`PCLS 2000×2000` `v4` `128×128` compact** | 256 | **`17.56 MiB` (`4.39`)** | **`-54.7%` (`2.21×`)** | **`18.08 MiB`** | **`-61.2%` (`2.58×`)** | 623 s* |
+
+*\*`v4-fast` eliminates `testAo()` when `hires-client-ao: true` (`2.47% → 0.00%`), cuts `PRBMWriter` CPU by `-44.1%` (`2.72% → 1.52%`, `0.00%` alloc), reduces GC pauses by `-28.3%`, and cuts `128×128` `PCLS 1024×1024` render time from `119 s` (`-Xmx4g`) to **`96 s`** (`-Xmx8g`).*
 
 *Pure-Java `bluemap-cli-compact.jar`: **7.2 MiB** (no `zstd-jni` or `webp-imageio` bundled). Self-contained single-file tiles (no external `templates.bin`, `Ctrl+C` crash-safe).*
 
