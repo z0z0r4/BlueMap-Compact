@@ -314,8 +314,8 @@ export class PRBMLoader {
     parse ( arrayBuffer, offset, anchorX, anchorZ ) {
         const startOffset = offset || 0;
         const version = new Uint8Array( arrayBuffer, startOffset, 1 )[ 0 ];
-        if ( version === 3 || version === 4 ) {
-            return decodePrbmV34( arrayBuffer, startOffset, version, anchorX, anchorZ );
+        if ( version === 4 ) {
+            return decodePrbmV4( arrayBuffer, startOffset, anchorX, anchorZ );
         }
         let data = decodePrwm( arrayBuffer, offset ),
             attributesKey = Object.keys( data.attributes ),
@@ -397,8 +397,21 @@ function hashToFloat32( bx, bz, seed ) {
     return ( Math.imul( h, ( h + 456149 ) | 0 ) & 0x00ffffff ) / 16777216.0;
 }
 
-function decodePrbmV34( buffer, offset, version, anchorX, anchorZ ) {
-    const arrays = decodePrbmV34Arrays( buffer, offset, version, anchorX, anchorZ );
+const V4_LIGHT_LUT = [ 0, 2, 4, 6, 8, 10, 12, 15 ];
+
+function variantYRotStep( wx, wy, wz ) {
+    const h = ( Math.imul( wx | 0, 73438747 ) ^ Math.imul( wy | 0, 9357269 ) ^ Math.imul( wz | 0, 4335792 ) ) | 0;
+    const f = ( Math.imul( h, ( h + 456149 ) | 0 ) & 0x00ffffff ) / 16777216.0;
+    let sel = f * 4.0;
+    for ( let i = 0; i < 4; i ++ ) {
+        sel -= 1.0;
+        if ( sel <= 0.0 ) return i;
+    }
+    return 3;
+}
+
+function decodePrbmV4( buffer, offset, anchorX, anchorZ ) {
+    const arrays = decodePrbmV4Arrays( buffer, offset, anchorX, anchorZ );
     const geometry = new BufferGeometry();
     const attrs = [
         ['position',   arrays.posOut, 3, false],
@@ -421,38 +434,34 @@ function decodePrbmV34( buffer, offset, version, anchorX, anchorZ ) {
     return geometry;
 }
 
-export function decodePrbmV34Arrays( buffer, offset, version, anchorX, anchorZ ) {
-    const V3_AXIS_MAP = [[0,2,1],[0,2,1],[1,0,2],[1,0,2],[2,0,1],[2,0,1]];
-    const V3_DIR_NORMALS = [[127,0,0],[-127,0,0],[0,127,0],[0,-127,0],[0,0,127],[0,0,-127]];
-    const V3_DIR_CORNERS = [
-        [[0,0],[0,1],[1,1],[1,0]],[[0,0],[1,0],[1,1],[0,1]],
-        [[0,0],[0,1],[1,1],[1,0]],[[0,0],[1,0],[1,1],[0,1]],
-        [[0,0],[1,0],[1,1],[0,1]],[[0,0],[0,1],[1,1],[1,0]],
-    ];
-    const V3_UV_MAPS_8 = [
-        [[0,0],[0,1],[1,1],[1,0]],[[0,1],[1,1],[1,0],[0,0]],
-        [[1,1],[1,0],[0,0],[0,1]],[[1,0],[0,0],[0,1],[1,1]],
-        [[0,0],[1,0],[1,1],[0,1]],[[1,0],[1,1],[0,1],[0,0]],
-        [[1,1],[0,1],[0,0],[1,0]],[[0,1],[0,0],[1,0],[1,1]],
-    ];
-    const V3_AO_LEVELS = [63,127,191,255];
-    function hashToFloat32( bx, bz, seed ) {
-        const h = ( Math.imul( bx | 0, 73428767 ) ^ Math.imul( bz | 0, 4382893 ) ^ Math.imul( seed | 0, 457 ) ) | 0;
-        return ( Math.imul( h, ( h + 456149 ) | 0 ) & 0x00ffffff ) / 16777216.0;
-    }
+export function decodePrbmV4Arrays( buffer, offset, anchorX, anchorZ ) {
     const applyOffsets = ( anchorX !== undefined && anchorZ !== undefined );
     const u8 = new Uint8Array( buffer, offset );
     const dv = new DataView( buffer, offset );
     let p = 0;
-    p ++; // version (3 or 4)
-    p ++; // HEADER_BITS
-    p += 3; // totalVerts (derived below as totalQuads * 4)
-    p += 3; // indicesNumber (0)
-    const caGroupCount = dv.getUint32( p, true ); p += 4;
-    const caCount = dv.getUint32( p, true ); p += 4;
 
-    // Color palette
+    function readUVarint() {
+        let v = 0, shift = 0;
+        while ( true ) {
+            const b = u8[ p ++ ];
+            v |= ( b & 0x7F ) << shift;
+            if ( ( b & 0x80 ) === 0 ) return v >>> 0;
+            shift += 7;
+        }
+    }
+
+    // --- Header (16 bytes) ---
+    p ++; // version = 4
+    const modeFlags = u8[ p ++ ];
+    const clientAO = ( modeFlags & 0x01 ) !== 0;
+    const compactLC = ( modeFlags & 0x02 ) !== 0;
+    const compactTmpl = ( modeFlags & 0x04 ) !== 0;
     const palCount = dv.getUint16( p, true ); p += 2;
+    const totalQuads = dv.getUint32( p, true ); p += 4;
+    const voxelCount = dv.getUint32( p, true ); p += 4;
+    const sigCount = dv.getUint32( p, true ); p += 4;
+
+    // --- Palette ---
     const palR = new Uint8Array( palCount );
     const palG = new Uint8Array( palCount );
     const palB = new Uint8Array( palCount );
@@ -463,83 +472,188 @@ export function decodePrbmV34Arrays( buffer, offset, version, anchorX, anchorZ )
         palB[ i ] = u8[ p ++ ];
     }
 
-    // Class A group headers
-    const caGroups = new Array( caGroupCount );
-    for ( let i = 0; i < caGroupCount; i ++ ) {
-        const dir = u8[ p ++ ];
-        const mat = dv.getInt32( p, true ); p += 4;
-        const count = dv.getUint32( p, true ); p += 4;
-        caGroups[ i ] = { dir, mat, count };
+    // --- Escape Templates ---
+    const tmplCount = dv.getUint32( p, true ); p += 4;
+    let tFlags = null, tMat = null, tmplPos = null, tmplUv = null, tmplNrm = null;
+    if ( tmplCount > 0 ) {
+        tFlags = u8.subarray( p, p + tmplCount ); p += tmplCount;
+        tMat = new Int32Array( buffer.slice( offset + p, offset + p + tmplCount * 4 ) ); p += tmplCount * 4;
+        if ( compactTmpl ) {
+            const tpQ = new Int16Array( buffer.slice( offset + p, offset + p + tmplCount * 24 ) ); p += tmplCount * 24;
+            tmplPos = new Float32Array( tmplCount * 12 );
+            for ( let i = 0; i < tpQ.length; i ++ ) tmplPos[ i ] = tpQ[ i ] * ( 1.0 / 256.0 );
+            const tuQ = new Int16Array( buffer.slice( offset + p, offset + p + tmplCount * 16 ) ); p += tmplCount * 16;
+            tmplUv = new Float32Array( tmplCount * 8 );
+            for ( let i = 0; i < tuQ.length; i ++ ) tmplUv[ i ] = tuQ[ i ] * ( 1.0 / 4096.0 );
+        } else {
+            tmplPos = new Float32Array( buffer.slice( offset + p, offset + p + tmplCount * 48 ) ); p += tmplCount * 48;
+            tmplUv = new Float32Array( buffer.slice( offset + p, offset + p + tmplCount * 32 ) ); p += tmplCount * 32;
+        }
+        const expNrmCount = dv.getUint32( p, true ); p += 4;
+        const expNrm = expNrmCount > 0 ? new Int8Array( buffer, offset + p, expNrmCount * 3 ) : null;
+        p += expNrmCount * 3;
+
+        tmplNrm = new Int8Array( tmplCount * 3 );
+        let enIdx = 0;
+        for ( let t = 0; t < tmplCount; t ++ ) {
+            const no = t * 3;
+            if ( ( tFlags[ t ] & 0x01 ) !== 0 ) {
+                tmplNrm[ no ]     = expNrm[ enIdx * 3 ];
+                tmplNrm[ no + 1 ] = expNrm[ enIdx * 3 + 1 ];
+                tmplNrm[ no + 2 ] = expNrm[ enIdx * 3 + 2 ];
+                enIdx ++;
+            } else {
+                const po = t * 12;
+                const ax = tmplPos[ po + 3 ] - tmplPos[ po ];
+                const ay = tmplPos[ po + 4 ] - tmplPos[ po + 1 ];
+                const az = tmplPos[ po + 5 ] - tmplPos[ po + 2 ];
+                const bx = tmplPos[ po + 6 ] - tmplPos[ po ];
+                const by = tmplPos[ po + 7 ] - tmplPos[ po + 1 ];
+                const bz = tmplPos[ po + 8 ] - tmplPos[ po + 2 ];
+                let nx = ay * bz - az * by;
+                let ny = az * bx - ax * bz;
+                let nz = ax * by - ay * bx;
+                const len = Math.hypot( nx, ny, nz );
+                if ( len > 1e-12 ) { nx /= len; ny /= len; nz /= len; }
+                let qx = Math.trunc( nx * 128 - 0.5 );
+                let qy = Math.trunc( ny * 128 - 0.5 );
+                let qz = Math.trunc( nz * 128 - 0.5 );
+                tmplNrm[ no ]     = qx < -128 ? -128 : ( qx > 127 ? 127 : qx );
+                tmplNrm[ no + 1 ] = qy < -128 ? -128 : ( qy > 127 ? 127 : qy );
+                tmplNrm[ no + 2 ] = qz < -128 ? -128 : ( qz > 127 ? 127 : qz );
+            }
+        }
     }
 
-    // Class A SoA streams
-    const coordsLen = dv.getUint32( p, true ); p += 4;
-    const coordsStart = p; p += coordsLen;
-    const aoArr = u8.subarray( p, p + caCount ); p += caCount;
-    const lightArr = u8.subarray( p, p + caCount ); p += caCount;
-    const flagsArr = u8.subarray( p, p + caCount ); p += caCount;
+    // --- sig_dict ---
+    const sigDictLen = dv.getUint32( p, true ); p += 4;
+    const sigDictEnd = p + sigDictLen;
+    const sigs = new Array( sigCount );
+    for ( let s = 0; s < sigCount; s ++ ) {
+        const hdr = u8[ p ++ ];
+        let caLen = hdr & 0x0F;
+        if ( caLen === 15 ) caLen = readUVarint();
+        const hasEsc = ( hdr & 0x10 ) !== 0;
+        const isOcc = ( hdr & 0x20 ) !== 0;
+        const escLen = hasEsc ? readUVarint() : 0;
+
+        const caDF = caLen > 0 ? new Uint8Array( caLen ) : null;
+        const caMatT = caLen > 0 ? new Int32Array( caLen ) : null;
+        for ( let i = 0; i < caLen; i ++ ) {
+            caDF[ i ] = u8[ p ++ ];
+            caMatT[ i ] = readUVarint();
+        }
+        const escTidT = escLen > 0 ? new Int32Array( escLen ) : null;
+        for ( let i = 0; i < escLen; i ++ ) {
+            escTidT[ i ] = readUVarint();
+        }
+        sigs[ s ] = { occluder: isOcc, caLen, escLen, caDF, caMatT, escTidT };
+    }
+    p = sigDictEnd;
+
+    // --- Voxel streams ---
+    const colCoordsLen = dv.getUint32( p, true ); p += 4;
+    const colCoordsStart = p; p += colCoordsLen;
+    const sigIdsLen = dv.getUint32( p, true ); p += 4;
+    const sigIdsStart = p; p += sigIdsLen;
+    const lightArr = u8.subarray( p, p + totalQuads ); p += totalQuads;
     const tintLen = dv.getUint32( p, true ); p += 4;
     const tintArr = u8.subarray( p, p + tintLen ); p += tintLen;
 
-    // Escape headers (v3: raw quads; v4: template instanced)
-    let escCount = 0;
-    let escGroupCount = 0;
-    let escGroups = null;
-    let tmplCount = 0;
-    let tmplPos = null, tmplUv = null, tmplNrm = null, tmplMat = null;
-    let instGroups = null, instCoordsStart = 0, instAo = null, instBl = null, instSl = null, instCol = null;
+    let caAoArr = null, escAoArr = null;
+    if ( ! clientAO ) {
+        const caAoLen = dv.getUint32( p, true ); p += 4;
+        caAoArr = u8.subarray( p, p + caAoLen ); p += caAoLen;
+        const escAoLen = dv.getUint32( p, true ); p += 4;
+        escAoArr = u8.subarray( p, p + escAoLen * 4 ); p += escAoLen * 4;
+    }
 
-    if ( version === 3 ) {
-        escCount = dv.getUint32( p, true ); p += 4;
-        escGroupCount = dv.getUint32( p, true ); p += 4;
-        escGroups = new Array( escGroupCount );
-        for ( let i = 0; i < escGroupCount; i ++ ) {
-            const mat = dv.getInt32( p, true ); p += 4;
-            const count = dv.getUint32( p, true ); p += 4;
-            escGroups[ i ] = { mat, count };
+    // --- Pass 1: Counting-sort tally per materialIndex + build flat voxel occluder set ---
+    let occTable = null;
+    let occMask = 0;
+    function occPack( bx, by, bz ) {
+        const rx = bx + 128;
+        const rz = bz + 128;
+        const ry = by + 2048;
+        if ( ( rx | rz ) < 0 || rx >= 512 || rz >= 512 || ry < 0 || ry >= 4096 ) return -1;
+        return rx | ( rz << 9 ) | ( ry << 18 );
+    }
+    function occAdd( bx, by, bz ) {
+        const key = occPack( bx, by, bz );
+        if ( key < 0 ) return;
+        let slot = ( Math.imul( key, 0x9E3779B1 ) >>> 0 ) & occMask;
+        while ( true ) {
+            const cur = occTable[ slot ];
+            if ( cur === key ) return;
+            if ( cur === -1 ) { occTable[ slot ] = key; return; }
+            slot = ( slot + 1 ) & occMask;
         }
-    } else {
-        tmplCount = dv.getUint32( p, true ); p += 4;
-        escCount = dv.getUint32( p, true ); p += 4;
-        if ( tmplCount > 0 ) {
-            tmplPos = new Float32Array( buffer.slice( offset + p, offset + p + tmplCount * 48 ) ); p += tmplCount * 48;
-            tmplUv  = new Float32Array( buffer.slice( offset + p, offset + p + tmplCount * 32 ) ); p += tmplCount * 32;
-            tmplNrm = new Int8Array( buffer, offset + p, tmplCount * 3 ); p += tmplCount * 3;
-            tmplMat = new Int32Array( buffer.slice( offset + p, offset + p + tmplCount * 4 ) ); p += tmplCount * 4;
-            escGroupCount = dv.getUint32( p, true ); p += 4;
-            instGroups = new Array( escGroupCount );
-            for ( let i = 0; i < escGroupCount; i ++ ) {
-                const tid = dv.getUint32( p, true ); p += 4;
-                const count = dv.getUint32( p, true ); p += 4;
-                instGroups[ i ] = { tid, count };
-            }
-            const instCoordsLen = dv.getUint32( p, true ); p += 4;
-            instCoordsStart = p; p += instCoordsLen;
-            instAo  = u8.subarray( p, p + escCount * 4 ); p += escCount * 4;
-            instBl  = new Int8Array( buffer, offset + p, escCount ); p += escCount;
-            instSl  = new Int8Array( buffer, offset + p, escCount ); p += escCount;
-            instCol = u8.subarray( p, p + escCount * 3 ); p += escCount * 3;
+    }
+    function occHas( bx, by, bz ) {
+        const key = occPack( bx, by, bz );
+        if ( key < 0 ) return 0;
+        let slot = ( Math.imul( key, 0x9E3779B1 ) >>> 0 ) & occMask;
+        while ( true ) {
+            const cur = occTable[ slot ];
+            if ( cur === key ) return 1;
+            if ( cur === -1 ) return 0;
+            slot = ( slot + 1 ) & occMask;
         }
     }
 
-    // Pass 1: Counting-sort tally per distinct materialIndex (ascending order matches ArrayTileModel.sort())
+    if ( clientAO && voxelCount > 0 ) {
+        let cap = 1024;
+        const target = Math.max( 1024, Math.min( voxelCount * 2, 1 << 20 ) );
+        while ( cap < target ) cap <<= 1;
+        occTable = new Int32Array( cap );
+        occTable.fill( -1 );
+        occMask = cap - 1;
+    }
+
     const matCounts = new Map();
-    for ( let g = 0; g < caGroupCount; g ++ ) {
-        const { mat, count } = caGroups[ g ];
-        if ( count > 0 ) matCounts.set( mat, ( matCounts.get( mat ) || 0 ) + count );
-    }
-    if ( escCount > 0 && version === 3 ) {
-        for ( let g = 0; g < escGroupCount; g ++ ) {
-            const { mat, count } = escGroups[ g ];
-            if ( count > 0 ) matCounts.set( mat, ( matCounts.get( mat ) || 0 ) + count );
+    const sigIds = new Int32Array( voxelCount );
+    let sp = sigIdsStart;
+    let cp = colCoordsStart;
+    let bz = 0, bx = 0, by = 0;
+
+    function readSVarintAtC() {
+        let z = 0, shift = 0;
+        while ( true ) {
+            const b = u8[ cp ++ ];
+            z |= ( b & 0x7F ) << shift;
+            if ( ( b & 0x80 ) === 0 ) break;
+            shift += 7;
         }
-    } else if ( escCount > 0 && version === 4 ) {
-        for ( let g = 0; g < escGroupCount; g ++ ) {
-            const { tid, count } = instGroups[ g ];
-            if ( count > 0 ) {
-                const mat = tmplMat[ tid ];
-                matCounts.set( mat, ( matCounts.get( mat ) || 0 ) + count );
-            }
+        return ( z >>> 1 ) ^ -( z & 1 );
+    }
+    function readUVarintAtS() {
+        let v = 0, shift = 0;
+        while ( true ) {
+            const b = u8[ sp ++ ];
+            v |= ( b & 0x7F ) << shift;
+            if ( ( b & 0x80 ) === 0 ) return v >>> 0;
+            shift += 7;
+        }
+    }
+
+    for ( let vi = 0; vi < voxelCount; vi ++ ) {
+        const sid = readUVarintAtS();
+        sigIds[ vi ] = sid;
+        const sig = sigs[ sid ];
+
+        bz += readSVarintAtC();
+        bx += readSVarintAtC();
+        by += readSVarintAtC();
+        if ( clientAO && sig.occluder ) occAdd( bx, by, bz );
+
+        for ( let i = 0; i < sig.caLen; i ++ ) {
+            const mat = sig.caMatT[ i ] >>> 1;
+            matCounts.set( mat, ( matCounts.get( mat ) || 0 ) + 1 );
+        }
+        for ( let i = 0; i < sig.escLen; i ++ ) {
+            const tid = sig.escTidT[ i ] >>> 1;
+            const mat = tMat[ tid ];
+            matCounts.set( mat, ( matCounts.get( mat ) || 0 ) + 1 );
         }
     }
 
@@ -555,7 +669,7 @@ export function decodePrbmV34Arrays( buffer, offset, version, anchorX, anchorZ )
         prefixQ += cnt;
     }
 
-    const totalQuads = caCount + escCount;
+    // --- Pass 2: Scatter voxels directly into contiguous materialIndex slots ---
     const vertCount = totalQuads * 4;
     const posOut = new Float32Array( vertCount * 3 );
     const nrmOut = new Int8Array( vertCount * 3 );
@@ -565,55 +679,88 @@ export function decodePrbmV34Arrays( buffer, offset, version, anchorX, anchorZ )
     const blOut  = new Int8Array( vertCount );
     const slOut  = new Int8Array( vertCount );
 
-    let cp = coordsStart;
-    let tp = 0;
-    let caIdx = 0;
+    cp = colCoordsStart;
+    bz = 0; bx = 0; by = 0;
+    let li = 0, tp = 0, cai = 0, eai = 0;
+    const nbr = [ 0, 0, 0 ];
+    const s1 = [ 0, 0, 0 ];
+    const s2 = [ 0, 0, 0 ];
+    const cc = [ 0, 0, 0 ];
 
-    function readSVarint() {
-        let z = 0, shift = 0;
-        while ( true ) {
-            const b = u8[ cp ++ ];
-            z |= ( b & 0x7F ) << shift;
-            if ( ( b & 0x80 ) === 0 ) break;
-            shift += 7;
-        }
-        return ( z >>> 1 ) ^ -( z & 1 );
-    }
+    for ( let vi = 0; vi < voxelCount; vi ++ ) {
+        bz += readSVarintAtC();
+        bx += readSVarintAtC();
+        by += readSVarintAtC();
+        const sig = sigs[ sigIds[ vi ] ];
 
-    // Pass 2a: Scatter Class A quads directly into their contiguous materialIndex slot
-    for ( let g = 0; g < caGroupCount; g ++ ) {
-        const { dir, mat, count } = caGroups[ g ];
-        const axes = V3_AXIS_MAP[ dir ];
-        const ac = axes[ 0 ], au = axes[ 1 ], av = axes[ 2 ];
-        const nrm = V3_DIR_NORMALS[ dir ];
-        const baseCorners = V3_DIR_CORNERS[ dir ];
-        let dstQ = matCursor.get( mat );
+        // Class A faces
+        for ( let i = 0; i < sig.caLen; i ++ ) {
+            const df = sig.caDF[ i ];
+            const matT = sig.caMatT[ i ];
+            const dir = df & 0x07;
+            let uvId = ( df >> 3 ) & 0x07;
+            let diagFlip = ( df >> 6 ) & 0x01;
+            const hasRandYRot4 = ( df & 0x80 ) !== 0;
+            const hasTint = ( matT & 1 ) !== 0;
+            const mat = matT >>> 1;
 
-        let plane = 0, vv = 0, uu = 0;
-        for ( let k = 0; k < count; k ++ ) {
-            plane += readSVarint();
-            vv += readSVarint();
-            uu += readSVarint();
+            if ( hasRandYRot4 && applyOffsets && ( dir === 2 || dir === 3 ) ) {
+                const rot = variantYRotStep( anchorX + bx, by, anchorZ + bz );
+                const uvRot = ( dir === 2 ) ? ( ( uvId + rot ) & 3 ) : ( ( uvId - rot ) & 3 );
+                uvId = ( uvId & 4 ) | uvRot;
+            }
 
-            const aoB = aoArr[ caIdx ];
-            const lightB = lightArr[ caIdx ];
-            const flags = flagsArr[ caIdx ];
-            caIdx ++;
-
-            const uvId = flags & 0x07;
-            const diagFlip = ( flags >> 3 ) & 0x01;
-            const hasTint = ( flags >> 4 ) & 0x01;
+            const lightB = lightArr[ li ++ ];
             const cidx = hasTint ? tintArr[ tp ++ ] : 0;
             const r = palR[ cidx ], gg = palG[ cidx ], b = palB[ cidx ];
-            const sl = ( lightB >> 4 ) & 0x0F;
-            const bl = lightB & 0x0F;
-            const uvm = V3_UV_MAPS_8[ uvId ];
+            const sl = compactLC ? V4_LIGHT_LUT[ ( lightB >> 4 ) & 0x07 ] : ( ( lightB >> 4 ) & 0x0F );
+            const bl = compactLC ? V4_LIGHT_LUT[ lightB & 0x07 ] : ( lightB & 0x0F );
+            const aoB = clientAO ? 0 : caAoArr[ cai ++ ];
 
+            const axes = V3_AXIS_MAP[ dir ];
+            const ac = axes[ 0 ], au = axes[ 1 ], av = axes[ 2 ];
+            const nrm = V3_DIR_NORMALS[ dir ];
+            const baseCorners = V3_DIR_CORNERS[ dir ];
+            const uvm = V3_UV_MAPS_8[ uvId ];
+            const posShift = ( dir & 1 ) === 0 ? 1 : 0;
+            const plane = ( ac === 0 ? bx : ( ac === 1 ? by : bz ) ) + posShift;
+            const uu = ( au === 0 ? bx : ( au === 1 ? by : bz ) );
+            const vv = ( av === 0 ? bx : ( av === 1 ? by : bz ) );
+
+            let ao0 = 255, ao1 = 255, ao2 = 255, ao3 = 255;
+            if ( clientAO ) {
+                const nShift = ( dir & 1 ) === 0 ? 0 : -1;
+                nbr[ ac ] = plane + nShift;
+                nbr[ au ] = uu;
+                nbr[ av ] = vv;
+                for ( let cIdx = 0; cIdx < 4; cIdx ++ ) {
+                    const corner = baseCorners[ cIdx ];
+                    const su = corner[ 0 ] === 1 ? 1 : -1;
+                    const sv = corner[ 1 ] === 1 ? 1 : -1;
+                    s1[ ac ] = nbr[ ac ]; s1[ au ] = nbr[ au ] + su; s1[ av ] = nbr[ av ];
+                    s2[ ac ] = nbr[ ac ]; s2[ au ] = nbr[ au ];      s2[ av ] = nbr[ av ] + sv;
+                    cc[ ac ] = nbr[ ac ]; cc[ au ] = nbr[ au ] + su; cc[ av ] = nbr[ av ] + sv;
+                    let occ = occHas( s1[ 0 ], s1[ 1 ], s1[ 2 ] )
+                            + occHas( s2[ 0 ], s2[ 1 ], s2[ 2 ] )
+                            + occHas( cc[ 0 ], cc[ 1 ], cc[ 2 ] );
+                    if ( occ > 3 ) occ = 3;
+                    const avVal = V3_AO_LEVELS[ 3 - occ ];
+                    if ( cIdx === 0 ) ao0 = avVal;
+                    else if ( cIdx === 1 ) ao1 = avVal;
+                    else if ( cIdx === 2 ) ao2 = avVal;
+                    else ao3 = avVal;
+                }
+                diagFlip = ( ao0 + ao2 < ao1 + ao3 ) ? 1 : 0;
+            }
+
+            const dstQ = matCursor.get( mat );
+            matCursor.set( mat, dstQ + 1 );
             const baseV = dstQ * 4;
             for ( let m = 0; m < 4; m ++ ) {
-                const vi = baseV + m;
-                const corner = baseCorners[ ( m + diagFlip ) & 3 ];
-                const po = vi * 3;
+                const vOut = baseV + m;
+                const sIdx = ( m + diagFlip ) & 3;
+                const corner = baseCorners[ sIdx ];
+                const po = vOut * 3;
                 posOut[ po + ac ] = plane;
                 posOut[ po + au ] = uu + corner[ 0 ];
                 posOut[ po + av ] = vv + corner[ 1 ];
@@ -623,118 +770,73 @@ export function decodePrbmV34Arrays( buffer, offset, version, anchorX, anchorZ )
                 colOut[ po ]     = r;
                 colOut[ po + 1 ] = gg;
                 colOut[ po + 2 ] = b;
-                const uo = vi * 2;
-                uvOut[ uo ]     = uvm[ m ][ 0 ];
-                uvOut[ uo + 1 ] = uvm[ m ][ 1 ];
-                aoOut[ vi ] = V3_AO_LEVELS[ ( aoB >> ( m * 2 ) ) & 0x03 ];
-                blOut[ vi ] = bl;
-                slOut[ vi ] = sl;
+                const uo = vOut * 2;
+                const uvIdx = clientAO ? sIdx : m;
+                uvOut[ uo ]     = uvm[ uvIdx ][ 0 ];
+                uvOut[ uo + 1 ] = uvm[ uvIdx ][ 1 ];
+                aoOut[ vOut ] = clientAO
+                    ? ( sIdx === 0 ? ao0 : sIdx === 1 ? ao1 : sIdx === 2 ? ao2 : ao3 )
+                    : V3_AO_LEVELS[ ( aoB >> ( m * 2 ) ) & 0x03 ];
+                blOut[ vOut ] = bl;
+                slOut[ vOut ] = sl;
             }
-            dstQ ++;
         }
-        matCursor.set( mat, dstQ );
-    }
 
-    // Pass 2b: Scatter Escape stream quads (v3 raw or v4 template instanced)
-    if ( escCount > 0 && version === 3 ) {
-        const ePos = new Float32Array( buffer.slice( offset + p, offset + p + escCount * 48 ) ); p += escCount * 48;
-        const eNrm = new Int8Array( buffer, offset + p, escCount * 12 ); p += escCount * 12;
-        const eCol = new Uint8Array( buffer, offset + p, escCount * 12 ); p += escCount * 12;
-        const eUv  = new Float32Array( buffer.slice( offset + p, offset + p + escCount * 32 ) ); p += escCount * 32;
-        const eAo  = new Uint8Array( buffer, offset + p, escCount * 4 ); p += escCount * 4;
-        const eBl  = new Int8Array( buffer, offset + p, escCount * 4 ); p += escCount * 4;
-        const eSl  = new Int8Array( buffer, offset + p, escCount * 4 ); p += escCount * 4;
+        // Escape instances
+        for ( let i = 0; i < sig.escLen; i ++ ) {
+            const tidT = sig.escTidT[ i ];
+            const hasTint = ( tidT & 1 ) !== 0;
+            const tid = tidT >>> 1;
+            const mat = tMat[ tid ];
+            const isRandOff = ( tFlags[ tid ] & 0x04 ) !== 0;
+            const lightB = lightArr[ li ++ ];
+            const cidx = hasTint ? tintArr[ tp ++ ] : 0;
+            const cr = palR[ cidx ], cg = palG[ cidx ], cb = palB[ cidx ];
+            let slv = compactLC ? V4_LIGHT_LUT[ ( lightB >> 4 ) & 0x07 ] : ( ( lightB >> 4 ) & 0x0F );
+            const blv = compactLC ? V4_LIGHT_LUT[ lightB & 0x07 ] : ( lightB & 0x0F );
+            const ao0 = clientAO ? 0 : eai * 4;
+            if ( ! clientAO ) eai ++;
 
-        let srcQ = 0;
-        for ( let g = 0; g < escGroupCount; g ++ ) {
-            const { mat, count } = escGroups[ g ];
-            const dstQ = matCursor.get( mat );
-            const dstBaseV = dstQ * 4;
-            const srcBaseV = srcQ * 4;
-            posOut.set( ePos.subarray( srcBaseV * 3, ( srcBaseV + count * 4 ) * 3 ), dstBaseV * 3 );
-            nrmOut.set( eNrm.subarray( srcBaseV * 3, ( srcBaseV + count * 4 ) * 3 ), dstBaseV * 3 );
-            colOut.set( eCol.subarray( srcBaseV * 3, ( srcBaseV + count * 4 ) * 3 ), dstBaseV * 3 );
-            uvOut.set(  eUv.subarray(  srcBaseV * 2, ( srcBaseV + count * 4 ) * 2 ), dstBaseV * 2 );
-            aoOut.set(  eAo.subarray(  srcBaseV, srcBaseV + count * 4 ), dstBaseV );
-            blOut.set(  eBl.subarray(  srcBaseV, srcBaseV + count * 4 ), dstBaseV );
-            slOut.set(  eSl.subarray(  srcBaseV, srcBaseV + count * 4 ), dstBaseV );
-            if ( applyOffsets ) {
-                for ( let q = 0; q < count; q ++ ) {
-                    const bv = dstBaseV + q * 4;
-                    if ( ( slOut[ bv ] & 0x10 ) === 0 && ( slOut[ bv + 1 ] & 0x10 ) === 0 && ( slOut[ bv + 2 ] & 0x10 ) === 0 && ( slOut[ bv + 3 ] & 0x10 ) === 0 ) continue;
-                    const p0 = bv * 3;
-                    const cx = ( posOut[ p0 ] + posOut[ p0 + 3 ] + posOut[ p0 + 6 ] + posOut[ p0 + 9 ] ) * 0.25;
-                    const cz = ( posOut[ p0 + 2 ] + posOut[ p0 + 5 ] + posOut[ p0 + 8 ] + posOut[ p0 + 11 ] ) * 0.25;
-                    const bx = Math.floor( cx + anchorX );
-                    const bz = Math.floor( cz + anchorZ );
-                    const dx = ( hashToFloat32( bx, bz, 123984 ) - 0.5 ) * 0.75;
-                    const dz = ( hashToFloat32( bx, bz, 345542 ) - 0.5 ) * 0.75;
-                    for ( let v = 0; v < 4; v ++ ) {
-                        slOut[ bv + v ] &= 0x0F;
-                        posOut[ p0 + v * 3 ] += dx;
-                        posOut[ p0 + v * 3 + 2 ] += dz;
-                    }
-                }
-            }
-            srcQ += count;
-            matCursor.set( mat, dstQ + count );
-        }
-    } else if ( escCount > 0 && version === 4 ) {
-        cp = instCoordsStart;
-        let ii = 0;
-        for ( let g = 0; g < escGroupCount; g ++ ) {
-            const { tid, count } = instGroups[ g ];
-            const mat = tmplMat[ tid ];
-            const nx = tmplNrm[ tid * 3 ], ny = tmplNrm[ tid * 3 + 1 ], nz = tmplNrm[ tid * 3 + 2 ];
             const tp0 = tid * 12;
             const tu0 = tid * 8;
-            let dstQ = matCursor.get( mat );
+            const nx = tmplNrm[ tid * 3 ], ny = tmplNrm[ tid * 3 + 1 ], nz = tmplNrm[ tid * 3 + 2 ];
 
-            let by = 0, bz = 0, bx = 0;
-            for ( let k = 0; k < count; k ++ ) {
-                by += readSVarint();
-                bz += readSVarint();
-                bx += readSVarint();
-                const blv = instBl[ ii ];
-                let slv = instSl[ ii ];
-                const cr = instCol[ ii * 3 ], cg = instCol[ ii * 3 + 1 ], cb = instCol[ ii * 3 + 2 ];
-                const ao0 = ii * 4;
-                ii ++;
-
-                let offX = 0, offZ = 0;
-                if ( applyOffsets && ( slv & 0x10 ) !== 0 ) {
-                    slv &= 0x0F;
+            let offX = 0, offZ = 0;
+            if ( isRandOff ) {
+                if ( applyOffsets ) {
                     const cx = ( tmplPos[ tp0 ] + tmplPos[ tp0 + 3 ] + tmplPos[ tp0 + 6 ] + tmplPos[ tp0 + 9 ] ) * 0.25 + bx;
                     const cz = ( tmplPos[ tp0 + 2 ] + tmplPos[ tp0 + 5 ] + tmplPos[ tp0 + 8 ] + tmplPos[ tp0 + 11 ] ) * 0.25 + bz;
                     const wbx = Math.floor( cx + anchorX );
                     const wbz = Math.floor( cz + anchorZ );
                     offX = ( hashToFloat32( wbx, wbz, 123984 ) - 0.5 ) * 0.75;
                     offZ = ( hashToFloat32( wbx, wbz, 345542 ) - 0.5 ) * 0.75;
+                } else {
+                    slv |= 0x10;
                 }
-
-                const baseV = dstQ * 4;
-                for ( let v = 0; v < 4; v ++ ) {
-                    const vi = baseV + v;
-                    const po = vi * 3;
-                    posOut[ po ]     = tmplPos[ tp0 + v * 3 ]     + bx + offX;
-                    posOut[ po + 1 ] = tmplPos[ tp0 + v * 3 + 1 ] + by;
-                    posOut[ po + 2 ] = tmplPos[ tp0 + v * 3 + 2 ] + bz + offZ;
-                    nrmOut[ po ]     = nx;
-                    nrmOut[ po + 1 ] = ny;
-                    nrmOut[ po + 2 ] = nz;
-                    colOut[ po ]     = cr;
-                    colOut[ po + 1 ] = cg;
-                    colOut[ po + 2 ] = cb;
-                    const uo = vi * 2;
-                    uvOut[ uo ]     = tmplUv[ tu0 + v * 2 ];
-                    uvOut[ uo + 1 ] = tmplUv[ tu0 + v * 2 + 1 ];
-                    aoOut[ vi ] = instAo[ ao0 + v ];
-                    blOut[ vi ] = blv;
-                    slOut[ vi ] = slv;
-                }
-                dstQ ++;
             }
-            matCursor.set( mat, dstQ );
+
+            const dstQ = matCursor.get( mat );
+            matCursor.set( mat, dstQ + 1 );
+            const baseV = dstQ * 4;
+            for ( let v = 0; v < 4; v ++ ) {
+                const vOut = baseV + v;
+                const po = vOut * 3;
+                posOut[ po ]     = tmplPos[ tp0 + v * 3 ]     + bx + offX;
+                posOut[ po + 1 ] = tmplPos[ tp0 + v * 3 + 1 ] + by;
+                posOut[ po + 2 ] = tmplPos[ tp0 + v * 3 + 2 ] + bz + offZ;
+                nrmOut[ po ]     = nx;
+                nrmOut[ po + 1 ] = ny;
+                nrmOut[ po + 2 ] = nz;
+                colOut[ po ]     = cr;
+                colOut[ po + 1 ] = cg;
+                colOut[ po + 2 ] = cb;
+                const uo = vOut * 2;
+                uvOut[ uo ]     = tmplUv[ tu0 + v * 2 ];
+                uvOut[ uo + 1 ] = tmplUv[ tu0 + v * 2 + 1 ];
+                aoOut[ vOut ] = clientAO ? 255 : escAoArr[ ao0 + v ];
+                blOut[ vOut ] = blv;
+                slOut[ vOut ] = slv;
+            }
         }
     }
 

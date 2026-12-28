@@ -47,6 +47,7 @@ public class HiresModelManager {
 
     private final World world;
     private final GridStorage storage;
+    private final RenderSettings renderSettings;
     private final ThreadLocal<Collection<RenderPass>> renderPasses;
     private final ThreadLocal<Collection<RenderPass>> topOnlyRenderPasses;
     private final List<Consumer<Vector2i>> tileUpdateListeners = new CopyOnWriteArrayList<>();
@@ -57,6 +58,7 @@ public class HiresModelManager {
     public HiresModelManager(World world, GridStorage storage, ResourcePack resourcePack, TextureGallery textureGallery, RenderSettings renderSettings, Grid tileGrid) {
         this.world = world;
         this.storage = storage;
+        this.renderSettings = renderSettings;
         this.tileGrid = tileGrid;
 
         Collection<RenderPassType> renderPassTypes = List.copyOf(RenderPassType.REGISTRY.values());
@@ -92,8 +94,7 @@ public class HiresModelManager {
                         "One or more map-tiles are too complex to be completed (@~ %s to %s): %s".formatted(modelMin, modelMax, ex));
             }
 
-            model.sort();
-            save(model, tile);
+            save(model, tile, modelAnchor.getX(), modelAnchor.getZ());
 
             ArrayTileModel.instancePool().recycleInstance(model);
         } else {
@@ -138,11 +139,11 @@ public class HiresModelManager {
         tileUpdateListeners.remove(listener);
     }
 
-    private void save(final ArrayTileModel model, Vector2i tile) {
+    private void save(final ArrayTileModel model, Vector2i tile, int anchorX, int anchorZ) {
         try {
             storage.write(tile.getX(), tile.getY(), (OutputStream out) -> {
-                try (PRBMWriter modelWriter = new PRBMWriter(out)) {
-                    modelWriter.write(model);
+                try (PRBMWriter modelWriter = new PRBMWriter(out, renderSettings.isHiresClientAo())) {
+                    modelWriter.write(model, anchorX, anchorZ);
                 }
             });
         } catch (IOException e){

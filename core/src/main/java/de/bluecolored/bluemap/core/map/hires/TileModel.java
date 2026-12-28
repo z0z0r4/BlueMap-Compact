@@ -63,6 +63,14 @@ public interface TileModel {
 
     TileModel setMaterialIndex(int face, int m);
 
+    default TileModel setOccluder(int face, boolean occluder) {
+        return this;
+    }
+
+    default TileModel setRandomYRot4(int face, boolean randomYRot4) {
+        return this;
+    }
+
     TileModel invertOrientation(int face);
 
     TileModel rotate(

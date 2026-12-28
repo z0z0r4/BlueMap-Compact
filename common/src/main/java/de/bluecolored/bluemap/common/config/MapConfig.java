@@ -86,6 +86,8 @@ public class MapConfig implements MapSettings {
 
     private boolean lowresFillMasked = false;
 
+    private boolean hiresClientAo = true;
+
     private boolean renderEdges = true;
     private int edgeLightStrength = 15;
 
@@ -103,7 +105,7 @@ public class MapConfig implements MapSettings {
     @Nullable private ConfigurationNode markerSets = null;
 
     // hidden config fields
-    private int hiresTileSize = 32;
+    private int hiresTileSize = 128;
     private int lowresTileSize = 500;
     private int lodCount = 3;
     private int lodFactor = 5;

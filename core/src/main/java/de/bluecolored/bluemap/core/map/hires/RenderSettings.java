@@ -69,6 +69,14 @@ public interface RenderSettings {
         return false;
     }
 
+    /**
+     * When true, omits per-vertex ambient occlusion from PRBM v4 tiles and lets the browser
+     * reconstruct AO from the voxel occluder grid (compact mode). When false, writes lossless PRBM v4.
+     */
+    default boolean isHiresClientAo() {
+        return true;
+    }
+
     Mask getRenderMask();
 
     default boolean isInsideRenderBoundaries(int x, int z) {

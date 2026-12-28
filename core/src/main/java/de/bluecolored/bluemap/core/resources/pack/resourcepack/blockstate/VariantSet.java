@@ -42,6 +42,7 @@ public class VariantSet {
     private Variant[] variants;
 
     private transient double totalWeight;
+    private transient boolean equalWeightYRot4;
 
     public VariantSet(Variant... variants) {
         this(BlockStateCondition.all(), variants);
@@ -52,6 +53,41 @@ public class VariantSet {
         this.variants = variants;
 
         this.totalWeight = summarizeWeights();
+        this.equalWeightYRot4 = computeEqualWeightYRot4();
+        if (this.equalWeightYRot4) {
+            for (Variant v : variants) v.setRandomYRot4(true);
+        }
+    }
+
+    public boolean isEqualWeightYRot4() {
+        return equalWeightYRot4;
+    }
+
+    private boolean computeEqualWeightYRot4() {
+        if (variants == null || variants.length != 4) return false;
+        double w0 = variants[0].getWeight();
+        if (w0 <= 0) return false;
+        var m0 = variants[0].getModel();
+        if (m0 == null) return false;
+        for (int i = 0; i < 4; i++) {
+            Variant v = variants[i];
+            if (v == null || v.getWeight() != w0) return false;
+            if (!m0.equals(v.getModel())) return false;
+            if (v.getX() != 0f || v.getZ() != 0f || v.isUvlock()) return false;
+            int yi = Math.round(v.getY()) % 360;
+            if (yi < 0) yi += 360;
+            if (yi != i * 90) return false;
+        }
+        return true;
+    }
+
+    public static int yRotStep(int x, int y, int z) {
+        double selection = hashToFloat(x, y, z) * 4.0;
+        for (int i = 0; i < 4; i++) {
+            selection -= 1.0;
+            if (selection <= 0.0) return i;
+        }
+        return 3;
     }
 
     public BlockStateCondition getCondition() {

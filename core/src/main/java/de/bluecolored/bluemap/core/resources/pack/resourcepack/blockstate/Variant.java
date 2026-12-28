@@ -50,6 +50,8 @@ public class Variant {
 
     private transient boolean transformed;
     private transient MatrixM4f transformMatrix;
+    @Setter
+    private transient boolean randomYRot4;
 
     public Variant(ResourcePath<Model> model) {
         this.model = model;

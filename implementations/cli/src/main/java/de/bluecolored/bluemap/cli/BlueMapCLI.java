@@ -659,11 +659,13 @@ public class BlueMapCLI {
             );
 
             // Benchmark sample (optional, isolated temp dir deleted in finally!)
+            int tileSize = mapConfig.getHiresTileSize();
+            double areaScale = (tileSize / 32.0) * (tileSize / 32.0);
             boolean measured = false;
-            double hiresRate = Math.max(1, threads) * 2.5;
-            double topOnlyRate = Math.max(1, threads) * 11.25;
-            double avgHiresBytes = 10_000.0;
-            double avgHiresDisk4k = 12_288.0;
+            double hiresRate = (Math.max(1, threads) * 2.5) / areaScale;
+            double topOnlyRate = (Math.max(1, threads) * 11.25) / areaScale;
+            double avgHiresBytes = (mapConfig.isHiresClientAo() ? 2_800.0 : 4_800.0) * areaScale;
+            double avgHiresDisk4k = Math.ceil(avgHiresBytes / 4096.0) * 4096.0;
             int actualSample = 0;
 
             if (benchmarkSample > 0 && rep.fullHiresTiles > 0) {
@@ -759,7 +761,7 @@ public class BlueMapCLI {
                 }
             }
 
-            printEstimateReport(mapId, worldFolder, rep, threads, measured, actualSample, hiresRate, topOnlyRate, avgHiresBytes, avgHiresDisk4k);
+            printEstimateReport(mapId, worldFolder, rep, threads, tileSize, measured, actualSample, hiresRate, topOnlyRate, avgHiresBytes, avgHiresDisk4k);
         }
     }
 
@@ -793,6 +795,7 @@ public class BlueMapCLI {
             Path worldPath,
             ActivityMaskScanner.ActivityScanReport rep,
             int threads,
+            int tileSize,
             boolean measured,
             int sampleCount,
             double hiresRate,
@@ -807,8 +810,8 @@ public class BlueMapCLI {
         String minLabel = formatTicksShort(rep.minInhabitedTime);
 
         System.out.printf("=== Estimate: %s (%s) ===%n", mapId, worldPath);
-        System.out.printf("Regions: %,d | Populated Chunks: %,d | Full Hires Tiles: %,d | Lowres Tiles: %,d%n",
-                rep.regionCount, rep.populatedChunkCount, rep.fullHiresTiles, rep.lowresTiles);
+        System.out.printf("Regions: %,d | Populated Chunks: %,d | Full Hires Tiles (%dx%d): %,d | Lowres Tiles: %,d%n",
+                rep.regionCount, rep.populatedChunkCount, tileSize, tileSize, rep.fullHiresTiles, rep.lowresTiles);
         System.out.printf("Pre-Scan Time: %.2f s (%d threads, availableProcessors=%d)%n",
                 preScanSec, threads, Runtime.getRuntime().availableProcessors());
         if (measured) {

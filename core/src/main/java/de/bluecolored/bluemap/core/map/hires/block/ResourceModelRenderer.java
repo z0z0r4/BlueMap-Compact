@@ -239,6 +239,14 @@ public class ResourceModelRenderer implements BlockRenderer {
         tileModel.setMaterialIndex(face1, textureId);
         tileModel.setMaterialIndex(face2, textureId);
 
+        boolean blockOccluding = block.getProperties().isOccluding();
+        tileModel.setOccluder(face1, blockOccluding);
+        tileModel.setOccluder(face2, blockOccluding);
+
+        boolean ry4 = variant.isRandomYRot4();
+        tileModel.setRandomYRot4(face1, ry4);
+        tileModel.setRandomYRot4(face2, ry4);
+
         // ####### UV
         Vector4f uvRaw = face.getUv();
         float

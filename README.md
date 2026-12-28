@@ -1,17 +1,20 @@
 # BlueMap-Compact
 
-> Fork of [BlueMap-Minecraft/BlueMap](https://github.com/BlueMap-Minecraft/BlueMap) focused on **pure-Java lossless 3D tile compression (PRBM v4)**, pluggable lowres image formats (`LowresFormat.REGISTRY`), optional activity-based hires culling, and a live network telemetry meter (`Stats.js`).
+> Fork of [BlueMap-Minecraft/BlueMap](https://github.com/BlueMap-Minecraft/BlueMap) focused on **pure-Java 3D tile compression (PRBM v4 voxel-column + folded `sig_dict`)**, pluggable lowres image formats (`LowresFormat.REGISTRY`), optional activity-based hires culling, and a live network telemetry meter (`Stats.js`).
 
-## Key Changes (Zero New Core Dependencies)
+## Key Changes (Zero New Core Dependencies, Zero Geometry Culling)
 
-- **PRBM v4 (BMT L3) — 100% lossless 3D tile format** (`PRBMWriter.java` + `PRBMLoader.js`):
-  - **L1**: Implicit per-quad indexing (4 verts/quad instead of 6, `O(1)` shared procedural index buffer on the client — `-33.3%` VRAM).
-  - **L2**: Lossless Class A full-block face-stream grouped by `(dir, material)` with delta varints, exact 4×2-bit AO, packed light, 3-bit UV rotation/flip, and per-tile RGB tint palette.
-  - **L3**: Per-tile dynamic lossless `float32` template instancing for non-unit / rotated escape geometry (game-version & mod agnostic, `0.000000` error).
-  - Deterministic `isRandomOffset()` plant jitter moved to the browser via `sunlight` bit 4 (`0x10`) + exact 64-bit `BigInt` `hashToFloat(x, z, seed)` in `TileLoader.js` (`0` bytes on wire).
-  - Full backwards compatibility with PRBM `v1`, `v2`, `v3`, and `v4`.
+- **PRBM v4 — self-contained Voxel-Column + Folded `sig_dict` 3D tile format** (`PRBMWriter.java` + `PRBMLoader.js`):
+  - Occupied voxels sorted in `(bz, bx, by)` column order — `(bx, by, bz)` encoded **once per voxel**.
+  - Per-tile folded `sig_dict` packs Class-A `(dir, uvId, diagFlip, randYRot4, mat, hasTint)` + Escape `(tid, hasTint)` + exact Java **1-bit `isOccluder`** flag (no separate `ca_flags` or `inst_coords` streams).
+  - Fixes `matchAxisDir` so `-128` signed-byte normals (`-X/-Y/-Z`) promote to Class A.
+  - **`hires-client-ao: true`** (default in `map.conf`): omits wire AO (reconstructed on the client via flat open-addressed `Int32Array` occluder hash set), deterministically derives quad AO diagonal (`diagFlip`), uses compact `i16` template coords + 3-bit light + 6-bit tint. Set `hires-client-ao: false` for lossless AO, `f32` templates, 4-bit light, and 8-bit RGB.
+  - **Auto `VariantSet` Y-rot unbaking**: detects equal-weight pure Y-axis `[0, 90, 180, 270]` `VariantSet`s with zero hardcoded block names and restores exact `Math.imul` `hashToFloat(wx, wy, wz)` UV rotation in `PRBMLoader.js`.
+  - **Deterministic `isRandomOffset()` plant jitter**: preserved in Escape `tmplFlags` bit 2 (`0x04`) and restored via `Math.imul` in `PRBMLoader.js`.
+  - **`hires-tile-size: 128`** default in `map.conf` (`ArrayTileModel.MAX_CAPACITY = 8,000,000`, dead `model.sort()` removed in `HiresModelManager.java`, `(tileSize / 32)^2` scaling in `--estimate` / `--benchmark-sample`).
+  - Backwards compatible with upstream PRBM `v1` and `v2`.
 - **`LowresFormat.REGISTRY`**: Pluggable lowres tile image format API mirroring `Compression.REGISTRY` (built-in pure-Java `bluemap:png`; addons register formats like lossless WebP).
-- **`activity-mask` (`02-feat-activity-mask`)**: Standalone O(1) region/chunk precondition (`InhabitedTime`, POI/player activity) to render full 3D hires only around active areas.
+- **`activity-mask` (`02-feat-activity-mask`)**: Standalone parallel `long[16]` region-bitmap precondition (`InhabitedTime`, POI/player activity) to render full 3D hires only around active areas.
 - **`lowres-fill-masked` (`03-feat-lowres-fill-masked`)**: Optional fast top-only 2D lowres fill for masked-out tiles so the entire world remains navigable in flat/lowres view.
 - **`Stats.js` `NET` panel**: Live `KB/s` and total wire bytes counter in the webapp debug panel.
 
@@ -27,18 +30,20 @@
 java -jar bluemap-cli-compact.jar -c config --estimate
 
 # With isolated temp-dir benchmark sample for measured throughput, 4K disk size, and ETA
-java -jar bluemap-cli-compact.jar -c config --estimate --benchmark-sample 64
+java -jar bluemap-cli-compact.jar -c config --estimate --benchmark-sample 16
 ```
 
-## Measured Benchmark (12 Regions, Real Water & Lava, 4 Threads)
+## Measured Benchmarks (Zero Geometry Culling, `zstd-6` + WebP, 8 Threads)
 
-| Configuration | Pure Render | Hires Tiles | Hires Wire | Lowres (38) | Total Disk (`du -sb`) |
-|---|---:|---:|---:|---:|---:|
-| Baseline (`v1` + `gzip-6` + PNG) | 172 s | 1,024 | 54.83 MiB | 814 KiB (PNG) | **56.18 MiB** |
-| **Compact L3 Full 3D** (`v4` + `zstd-6` + WebP) | **162 s** | 1,024 | **6.86 MiB (`7.99×`)** | 510 KiB (WebP) | **7.86 MiB (`7.14×`)** |
-| **Compact L3 + Activity R=128** | **76 s (`2.26×`)** | 262 | **1.99 MiB (`27.6×`)** | 510 KiB (WebP) | **2.99 MiB (`18.8×`)** |
+| World / Config | Files | Hires Logical (`KiB/32t`) | vs Old `v4` `32×32` | 4KB Disk Hires | vs Old `4K` | Render s |
+|---|---:|---:|---:|---:|---:|---:|
+| **`world-fixture` old `v4` `32×32`** | 1,024 | `6.86 MiB` (`6.86`) | — | `8.82 MiB` | — | 162 s |
+| **`world-fixture` `v4` `128×128` lossless** (`client-ao=false`) | 64 | `5.30 MiB` (`5.30`) | **-22.7%** (`1.29×`) | `5.43 MiB` | **-38.4%** (`1.62×`) | 172 s |
+| **`world-fixture` `v4` `128×128` compact** (`client-ao=true`) | 64 | **`3.21 MiB` (`3.21`)** | **`-53.2%` (`2.14×`)** | **`3.33 MiB`** | **`-62.2%` (`2.65×`)** | 167 s |
+| **`PCLS 2000×2000` old `v4` `32×32`** | 4,096 | `38.80 MiB` (`9.70`) | — | `46.60 MiB` | — | 427 s |
+| **`PCLS 2000×2000` `v4` `128×128` compact** (`client-ao=true`) | 256 | **`17.56 MiB` (`4.39`)** | **`-54.7%` (`2.21×`)** | **`18.08 MiB`** | **`-61.2%` (`2.58×`)** | 623 s |
 
-*Pure-Java `bluemap-cli-pure-fork.jar`: **7.2 MiB** (no `zstd-jni` or `webp-imageio` bundled).*
+*Pure-Java `bluemap-cli-compact.jar`: **7.2 MiB** (no `zstd-jni` or `webp-imageio` bundled). Self-contained single-file tiles (no external `templates.bin`, `Ctrl+C` crash-safe).*
 
 ---
 

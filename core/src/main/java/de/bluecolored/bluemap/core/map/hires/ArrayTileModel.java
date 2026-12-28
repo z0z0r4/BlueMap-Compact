@@ -35,7 +35,7 @@ import java.time.Instant;
 
 public class ArrayTileModel implements TileModel {
     private static final float GROW_MULTIPLIER = 1.5f;
-    private static final int MAX_CAPACITY = 1000000;
+    private static final int MAX_CAPACITY = 8000000;
 
     private static final float SHRINK_MULTIPLIER = 1 / GROW_MULTIPLIER;
     private static final Duration SHRINK_TIME = Duration.ofMinutes(1);
@@ -73,6 +73,8 @@ public class ArrayTileModel implements TileModel {
     float[] color, uv, ao;
     byte[] sunlight, blocklight;
     int[] materialIndex, materialIndexSort, materialIndexSortSupport;
+    boolean[] occluder;
+    boolean[] randomYRot4;
 
     private transient Instant lastCapacityUse = Instant.now();
 
@@ -183,6 +185,18 @@ public class ArrayTileModel implements TileModel {
     @Override
     public ArrayTileModel setMaterialIndex(int face, int m) {
         materialIndex[face * FI_MATERIAL_INDEX] = m;
+        return this;
+    }
+
+    @Override
+    public ArrayTileModel setOccluder(int face, boolean occ) {
+        occluder[face] = occ;
+        return this;
+    }
+
+    @Override
+    public ArrayTileModel setRandomYRot4(int face, boolean ry4) {
+        randomYRot4[face] = ry4;
         return this;
     }
 
@@ -488,6 +502,8 @@ public class ArrayTileModel implements TileModel {
             float[] _color = color, _uv = uv, _ao = ao;
             byte[] _sunlight = sunlight, _blocklight = blocklight;
             int[] _materialIndex = materialIndex;
+            boolean[] _occluder = occluder;
+            boolean[] _randomYRot4 = randomYRot4;
 
             int newCapacity = (int) (capacity * GROW_MULTIPLIER) + count;
             if (newCapacity > MAX_CAPACITY) newCapacity = MAX_CAPACITY;
@@ -503,6 +519,8 @@ public class ArrayTileModel implements TileModel {
             System.arraycopy(_sunlight,         0, sunlight,        0, size * FI_SUNLIGHT);
             System.arraycopy(_blocklight,       0, blocklight,      0, size * FI_BLOCKLIGHT);
             System.arraycopy(_materialIndex,    0, materialIndex,   0, size * FI_MATERIAL_INDEX);
+            System.arraycopy(_occluder,         0, occluder,        0, size);
+            System.arraycopy(_randomYRot4,      0, randomYRot4,     0, size);
         }
     }
 
@@ -521,6 +539,8 @@ public class ArrayTileModel implements TileModel {
         sunlight =      new byte    [capacity * FI_SUNLIGHT];
         blocklight =    new byte    [capacity * FI_BLOCKLIGHT];
         materialIndex = new int     [capacity * FI_MATERIAL_INDEX];
+        occluder =      new boolean [capacity];
+        randomYRot4 =   new boolean [capacity];
 
         materialIndexSort = new int[materialIndex.length];
         materialIndexSortSupport = new int [materialIndex.length];
@@ -612,6 +632,16 @@ public class ArrayTileModel implements TileModel {
         vi = materialIndex[face1];
         materialIndex[face1] = materialIndex[face2];
         materialIndex[face2] = vi;
+
+        //swap occluder flag
+        boolean vbool = occluder[face1];
+        occluder[face1] = occluder[face2];
+        occluder[face2] = vbool;
+
+        //swap randomYRot4 flag
+        vbool = randomYRot4[face1];
+        randomYRot4[face1] = randomYRot4[face2];
+        randomYRot4[face2] = vbool;
     }
 
     public static InstancePool<ArrayTileModel> instancePool() {
