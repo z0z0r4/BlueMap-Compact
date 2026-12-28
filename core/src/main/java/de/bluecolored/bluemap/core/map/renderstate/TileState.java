@@ -67,6 +67,7 @@ public interface TileState extends Keyed, TileActionResolver {
     TileState NOT_GENERATED = new Impl(Key.bluemap("not-generated"));
     TileState MISSING_LIGHT = new Impl(Key.bluemap("missing-light"));
     TileState LOW_INHABITED_TIME = new Impl(Key.bluemap("low-inhabited-time"));
+    TileState LOW_INHABITED_TIME_LOWRES = new Impl(Key.bluemap("low-inhabited-time-lowres"));
     TileState CHUNK_ERROR = new Impl(Key.bluemap("chunk-error"));
 
     TileState RENDER_ERROR = new Impl(Key.bluemap("render-error"), (changed, bounds) ->
@@ -85,6 +86,7 @@ public interface TileState extends Keyed, TileActionResolver {
             NOT_GENERATED,
             MISSING_LIGHT,
             LOW_INHABITED_TIME,
+            LOW_INHABITED_TIME_LOWRES,
             CHUNK_ERROR,
             RENDER_ERROR
     );

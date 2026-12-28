@@ -60,6 +60,13 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
 
     private int[] chunkHashes;
     private ActionAndNextState[] tileActions;
+    private TileState[] oldTileStates;
+    private byte[] tileModes; // 0=normal, 1=renderLowresOnly, 2=fastDowngradeKeepLowres, 3=fastDowngradeVoid
+
+    private static final byte MODE_NORMAL = 0;
+    private static final byte MODE_LOWRES_ONLY = 1;
+    private static final byte MODE_FAST_DOWNGRADE_KEEP_LOWRES = 2;
+    private static final byte MODE_FAST_DOWNGRADE_VOID = 3;
 
     private volatile int nextTileX, nextTileZ;
     private volatile int atWork;
@@ -119,33 +126,76 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
             cancel();
         }
 
-        // check tile actions
+        // check tile actions & bidirectional 3-tier transitions (fill=false <-> fill=true <-> Full 3D)
         int tileMaxCount = tileSize.getX() * tileSize.getY();
         int tileRenderCount = 0;
-        int tileDeleteCount = 0;
+        int tileWorkCount = 0;
         tileActions = new ActionAndNextState[tileMaxCount];
+        oldTileStates = new TileState[tileMaxCount];
+        tileModes = new byte[tileMaxCount];
+        ActivityMaskScanner activityMask = map.getActivityMask();
+        boolean wantFill = map.getMapSettings().isLowresFillMasked();
+
         for (int x = 0; x < tileSize.getX(); x++) {
             for (int z = 0; z < tileSize.getY(); z++) {
                 Vector2i tile = new Vector2i(tileMin.getX() + x, tileMin.getY() + z);
-                TileState tileState = map.getMapTileState().get(tile.getX(), tile.getY()).getState();
+                TileState oldState = map.getMapTileState().get(tile.getX(), tile.getY()).getState();
+                boolean forced = force.test(oldState);
+                boolean chunksChanged = checkChunksHaveChanges(tile);
+                BoundsSituation bounds = checkTileBounds(tile);
 
                 int tileIndex = tileIndex(x, z);
-                tileActions[tileIndex] = tileState.findActionAndNextState(
-                        force.test(tileState) || checkChunksHaveChanges(tile),
-                        checkTileBounds(tile)
-                );
+                oldTileStates[tileIndex] = oldState;
+                tileModes[tileIndex] = MODE_NORMAL;
+                tileActions[tileIndex] = oldState.findActionAndNextState(forced || chunksChanged, bounds);
 
-                if (tileActions[tileIndex].action() == RENDER)
+                if (bounds != BoundsSituation.OUTSIDE) {
+                    boolean maskAllowsHires = (activityMask == null || activityMask.isTileActive(tile.getX(), tile.getY(), tileGrid, chunkGrid));
+                    boolean wasHires = (oldState == TileState.RENDERED || oldState == TileState.RENDERED_EDGE);
+                    boolean wasLowresOnly = (oldState == TileState.LOW_INHABITED_TIME_LOWRES);
+                    boolean wasVoid = (oldState == TileState.LOW_INHABITED_TIME);
+
+                    if (maskAllowsHires && (wasLowresOnly || wasVoid)) {
+                        // Upgrade to Full 3D hires
+                        TileState next = (bounds == BoundsSituation.INSIDE) ? TileState.RENDERED : TileState.RENDERED_EDGE;
+                        tileActions[tileIndex] = new ActionAndNextState(RENDER, next);
+                    } else if (!maskAllowsHires && wasVoid && wantFill) {
+                        // Upgrade void -> lowres-only (fill=true)
+                        tileModes[tileIndex] = MODE_LOWRES_ONLY;
+                        tileRenderCount++;
+                        tileWorkCount++;
+                        continue;
+                    } else if (!maskAllowsHires && wasHires && wantFill) {
+                        // Downgrade Full 3D -> lowres-only (fast path: 0 chunk reads when unchanged!)
+                        if (!chunksChanged && !forced) {
+                            tileModes[tileIndex] = MODE_FAST_DOWNGRADE_KEEP_LOWRES;
+                        } else {
+                            tileModes[tileIndex] = MODE_LOWRES_ONLY;
+                            tileRenderCount++;
+                        }
+                        tileWorkCount++;
+                        continue;
+                    } else if (!maskAllowsHires && (wasHires || wasLowresOnly) && !wantFill) {
+                        // Downgrade Full 3D / lowres-only -> clean void (0 chunk reads!)
+                        tileModes[tileIndex] = MODE_FAST_DOWNGRADE_VOID;
+                        tileWorkCount++;
+                        continue;
+                    }
+                }
+
+                if (tileActions[tileIndex].action() == RENDER) {
                     tileRenderCount++;
-                if (tileActions[tileIndex].action() == DELETE)
-                    tileDeleteCount++;
+                    tileWorkCount++;
+                } else if (tileActions[tileIndex].action() == DELETE) {
+                    tileWorkCount++;
+                }
             }
         }
 
         if (tileRenderCount >= tileMaxCount * 0.75)
             map.getWorld().preloadRegionChunks(regionPos.getX(), regionPos.getY());
 
-        if (tileRenderCount + tileDeleteCount == 0) {
+        if (tileWorkCount == 0) {
             completed = true;
             complete();
         }
@@ -194,40 +244,67 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
 
     private void processTile(int x, int z) {
         Vector2i tile = new Vector2i(tileMin.getX() + x, tileMin.getY() + z);
-        ActionAndNextState action = tileActions[tileIndex(x, z)];
+        int idx = tileIndex(x, z);
+        ActionAndNextState action = tileActions[idx];
+        TileState oldState = oldTileStates[idx];
+        byte mode = tileModes[idx];
         TileState resultState = TileState.RENDER_ERROR;
 
+        boolean hadRenderedData = (oldState == TileState.RENDERED
+                || oldState == TileState.RENDERED_EDGE
+                || oldState == TileState.LOW_INHABITED_TIME_LOWRES);
+
         try {
+            if (mode == MODE_LOWRES_ONLY) {
+                map.getHiresModelManager().deleteHiresTile(tile);
+                map.renderLowresOnly(tile);
+                resultState = TileState.LOW_INHABITED_TIME_LOWRES;
+            } else if (mode == MODE_FAST_DOWNGRADE_KEEP_LOWRES) {
+                map.getHiresModelManager().deleteHiresTile(tile);
+                resultState = TileState.LOW_INHABITED_TIME_LOWRES;
+            } else if (mode == MODE_FAST_DOWNGRADE_VOID) {
+                map.unrenderTile(tile);
+                resultState = TileState.LOW_INHABITED_TIME;
+            } else {
+                resultState = switch (action.action()) {
 
-            resultState = switch (action.action()) {
+                    case NONE -> action.state();
 
-                case NONE -> action.state();
-
-                case RENDER -> {
-                    TileState failedState = checkTileRenderPreconditions(tile);
-                    if (failedState != null){
-                        if (failedState == TileState.LOW_INHABITED_TIME && map.getMapSettings().isLowresFillMasked()) {
-                            map.renderLowresOnly(tile);
-                        } else {
-                            map.unrenderTile(tile);
+                    case RENDER -> {
+                        TileState failedState = checkTileRenderPreconditions(tile);
+                        if (failedState != null){
+                            if (failedState == TileState.LOW_INHABITED_TIME && map.getMapSettings().isLowresFillMasked()) {
+                                map.getHiresModelManager().deleteHiresTile(tile);
+                                map.renderLowresOnly(tile);
+                                yield TileState.LOW_INHABITED_TIME_LOWRES;
+                            } else {
+                                if (hadRenderedData) {
+                                    map.unrenderTile(tile);
+                                } else {
+                                    map.getHiresModelManager().deleteHiresTile(tile);
+                                }
+                                yield failedState;
+                            }
                         }
-                        yield failedState;
+
+                        map.renderTile(tile);
+                        yield action.state();
                     }
 
-                    map.renderTile(tile);
-                    yield action.state();
-                }
-
-                case DELETE -> {
-                    if (map.getMapSettings().isLowresFillMasked() && action.state() == TileState.OUT_OF_BOUNDS && hasGeneratedLightChunks(tile)) {
-                        map.renderLowresOnly(tile);
-                    } else {
-                        map.unrenderTile(tile);
+                    case DELETE -> {
+                        if (map.getMapSettings().isLowresFillMasked() && action.state() == TileState.OUT_OF_BOUNDS && hasGeneratedLightChunks(tile)) {
+                            map.getHiresModelManager().deleteHiresTile(tile);
+                            map.renderLowresOnly(tile);
+                        } else if (hadRenderedData) {
+                            map.unrenderTile(tile);
+                        } else {
+                            map.getHiresModelManager().deleteHiresTile(tile);
+                        }
+                        yield action.state();
                     }
-                    yield action.state();
-                }
 
-            };
+                };
+            }
 
         } catch (Exception ex) {
 

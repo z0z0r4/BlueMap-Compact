@@ -663,10 +663,20 @@ public class BlueMapCLI {
             int tileSize = mapConfig.getHiresTileSize();
             double areaScale = (tileSize / 32.0) * (tileSize / 32.0);
             boolean measured = false;
+            boolean lowresMeasured = false;
             double hiresRate = (Math.max(1, threads) * 2.5) / areaScale;
             double topOnlyRate = (Math.max(1, threads) * 11.25) / areaScale;
-            double avgHiresBytes = (tileSize / 32.0) * (tileSize / 32.0) * 3_200.0;
+            double avgHiresBytes = areaScale * 3_200.0;
             double avgHiresDisk4k = Math.ceil(avgHiresBytes / 4096.0) * 4096.0;
+            double lrAreaRatio = (mapConfig.getLowresTileSize() / 500.0) * (mapConfig.getLowresTileSize() / 500.0);
+            LowresFormat estLrFmt = LowresFormat.PNG;
+            StorageConfig estStCfg = blueMap.getConfig().getStorageConfigs().get(mapConfig.getStorage());
+            if (estStCfg instanceof FileConfig fc) {
+                estLrFmt = fc.getLowresFormat();
+            }
+            double baseLrBytes = estLrFmt.getId().toLowerCase().contains("webp") ? 72_000.0 : 115_000.0;
+            double avgLowresBytes = baseLrBytes * lrAreaRatio;
+            double avgLowresDisk4k = Math.ceil(avgLowresBytes / 4096.0) * 4096.0;
             int actualSample = 0;
 
             if (benchmarkSample > 0 && rep.fullHiresTiles > 0) {
@@ -742,17 +752,47 @@ public class BlueMapCLI {
                             avgHiresDisk4k = (double) sumDisk4k[0] / fileCnt[0];
                         }
 
-                        // Timed top-only sample (save=false)
-                        int topSampleCount = Math.min(48, Math.max(16, actualSample / 4));
-                        List<Vector2i> topTiles = rep.sampleHiresTiles(topSampleCount, false);
+                        // Timed top-only sample into isolated LowresTileManager to measure real lowres file sizes
+                        int topSampleCount = Math.min(48, Math.max(16, actualSample));
+                        Grid lrGrid = new Grid(mapConfig.getLowresTileSize());
+                        List<Vector2i> topTiles = rep.sampleLowresCellTiles(tileGrid, lrGrid, 3, topSampleCount);
+                        if (topTiles.isEmpty()) topTiles = rep.sampleHiresTiles(topSampleCount, false);
+                        Path topDir = tempDir.resolve(mapId + "-top");
+                        FileMapStorage topStorage = new FileMapStorage(topDir, comp, false, lrFmt, hrFmt);
+                        LowresTileManager topLtm = new LowresTileManager(topStorage, lrGrid, mapConfig.getLodCount(), mapConfig.getLodFactor());
                         long tTopStart = System.nanoTime();
                         List<Future<?>> tf = new ArrayList<>(topTiles.size());
                         for (Vector2i tile : topTiles) {
-                            tf.add(pool.submit(() -> hmm.render(tile, ltm, false)));
+                            tf.add(pool.submit(() -> hmm.render(tile, topLtm, false)));
                         }
                         for (Future<?> f : tf) awaitFuture(f);
                         double topSec = Math.max(1e-6, (System.nanoTime() - tTopStart) / 1e9);
                         topOnlyRate = topTiles.size() / topSec;
+                        topLtm.save();
+
+                        Path lrTilesDir = topDir.resolve("tiles");
+                        long[] lrSumLog = {0};
+                        long[] lrSum4k = {0};
+                        long[] lrCnt = {0};
+                        for (int lod = 1; lod <= mapConfig.getLodCount(); lod++) {
+                            Path lodDir = lrTilesDir.resolve(String.valueOf(lod));
+                            if (!Files.isDirectory(lodDir)) continue;
+                            try (Stream<Path> walk = Files.walk(lodDir)) {
+                                walk.filter(Files::isRegularFile).forEach(p -> {
+                                    try {
+                                        long sz = Files.size(p);
+                                        lrSumLog[0] += sz;
+                                        lrSum4k[0] += sz > 0 ? ((sz + 4095L) / 4096L) * 4096L : 0L;
+                                        lrCnt[0]++;
+                                    } catch (IOException ignore) {}
+                                });
+                            }
+                        }
+                        if (lrCnt[0] > 0) {
+                            avgLowresBytes = (double) lrSumLog[0] / lrCnt[0];
+                            avgLowresDisk4k = (double) lrSum4k[0] / lrCnt[0];
+                            lowresMeasured = true;
+                        }
                         measured = true;
                     } finally {
                         pool.shutdownNow();
@@ -764,7 +804,7 @@ public class BlueMapCLI {
                 }
             }
 
-            printEstimateReport(mapId, worldFolder, rep, threads, tileSize, measured, actualSample, hiresRate, topOnlyRate, avgHiresBytes, avgHiresDisk4k);
+            printEstimateReport(mapId, worldFolder, rep, threads, tileSize, measured, lowresMeasured, actualSample, hiresRate, topOnlyRate, avgHiresBytes, avgHiresDisk4k, avgLowresBytes, avgLowresDisk4k);
         }
     }
 
@@ -800,26 +840,28 @@ public class BlueMapCLI {
             int threads,
             int tileSize,
             boolean measured,
+            boolean lowresMeasured,
             int sampleCount,
             double hiresRate,
             double topOnlyRate,
             double avgHiresBytes,
-            double avgHiresDisk4k
+            double avgHiresDisk4k,
+            double avgLowresBytes,
+            double avgLowresDisk4k
     ) {
         double preScanSec = rep.scanTimeMs / 1000.0;
-        double avgLowresBytes = 55_000.0;
-        double avgLowresDisk4k = 57_344.0;
         double activePct = rep.fullHiresTiles > 0 ? (100.0 * rep.activeHiresTiles / rep.fullHiresTiles) : 0.0;
         String minLabel = formatTicksShort(rep.minInhabitedTime);
 
         System.out.printf("=== Estimate: %s (%s) ===%n", mapId, worldPath);
-        System.out.printf("Regions: %,d | Populated Chunks: %,d | Full Hires Tiles (%dx%d): %,d | Lowres Tiles: %,d%n",
-                rep.regionCount, rep.populatedChunkCount, tileSize, tileSize, rep.fullHiresTiles, rep.lowresTiles);
+        System.out.printf("Regions: %,d | Populated Chunks: %,d | Full Hires Tiles (%dx%d): %,d | Lowres Tiles: %,d (active-only: %,d)%n",
+                rep.regionCount, rep.populatedChunkCount, tileSize, tileSize, rep.fullHiresTiles, rep.lowresTiles, rep.activeLowresTiles);
         System.out.printf("Pre-Scan Time: %.2f s (%d threads, availableProcessors=%d)%n",
                 preScanSec, threads, Runtime.getRuntime().availableProcessors());
         if (measured) {
-            System.out.printf("[Benchmark Sample: %,d hires tiles @ %.1f tiles/s (top-only: %.1f tiles/s) | avg %.1f KiB/tile (%.1f KiB on 4K disk)]%n",
-                    sampleCount, hiresRate, topOnlyRate, avgHiresBytes / 1024.0, avgHiresDisk4k / 1024.0);
+            System.out.printf("[Benchmark Sample: %,d hires tiles @ %.1f tiles/s (top-only: %.1f tiles/s) | avg %.1f KiB/hires (%.1f KiB 4K) | avg %.1f KiB/lowres (%s)]%n",
+                    sampleCount, hiresRate, topOnlyRate, avgHiresBytes / 1024.0, avgHiresDisk4k / 1024.0,
+                    avgLowresBytes / 1024.0, lowresMeasured ? "measured" : "empirical");
         }
         System.out.println();
         System.out.printf("[Current Activity Config: min-inhabited-time=%d (%s), radius=%d]%n",
@@ -841,21 +883,28 @@ public class BlueMapCLI {
         System.out.println();
         String src = measured ? "measured" : "empirical";
         long maskedTiles = Math.max(0L, rep.fullHiresTiles - rep.activeHiresTiles);
+        double avgActiveLowresBytes = avgLowresBytes * rep.activeLowresFillRatio;
+        double avgActiveLowresDisk4k = avgActiveLowresBytes > 0 ? Math.ceil(avgActiveLowresBytes / 4096.0) * 4096.0 : 0.0;
+
         double fullLog = rep.fullHiresTiles * avgHiresBytes + rep.lowresTiles * avgLowresBytes;
         double full4k = rep.fullHiresTiles * avgHiresDisk4k + rep.lowresTiles * avgLowresDisk4k;
         double fullEta = rep.fullHiresTiles / Math.max(0.1, hiresRate);
-        double actLog = rep.activeHiresTiles * avgHiresBytes + rep.lowresTiles * avgLowresBytes;
-        double act4k = rep.activeHiresTiles * avgHiresDisk4k + rep.lowresTiles * avgLowresDisk4k;
+
+        double actVoidLog = rep.activeHiresTiles * avgHiresBytes + rep.activeLowresTiles * avgActiveLowresBytes;
+        double actVoid4k = rep.activeHiresTiles * avgHiresDisk4k + rep.activeLowresTiles * avgActiveLowresDisk4k;
         double actVoidEta = preScanSec + rep.activeHiresTiles / Math.max(0.1, hiresRate);
+
+        double actFillLog = rep.activeHiresTiles * avgHiresBytes + rep.lowresTiles * avgLowresBytes;
+        double actFill4k = rep.activeHiresTiles * avgHiresDisk4k + rep.lowresTiles * avgLowresDisk4k;
         double actFillEta = actVoidEta + maskedTiles / Math.max(0.1, topOnlyRate);
 
         System.out.printf("[Estimated Storage & Render Time (%d threads, %s)]%n", threads, src);
         System.out.printf("  1. Full 3D (no activity mask)         : ~%s logical (~%s on 4K disk) | ~%,d files | ETA ~%s%n",
                 formatBytes(fullLog), formatBytes(full4k), rep.fullHiresTiles + rep.lowresTiles, formatDurationSec(fullEta));
         System.out.printf("  2. Activity + Clean Void (fill=false) : ~%s logical (~%s on 4K disk) | ~%,d files | ETA ~%s%n",
-                formatBytes(actLog), formatBytes(act4k), rep.activeHiresTiles + rep.lowresTiles, formatDurationSec(actVoidEta));
+                formatBytes(actVoidLog), formatBytes(actVoid4k), rep.activeHiresTiles + rep.activeLowresTiles, formatDurationSec(actVoidEta));
         System.out.printf("  3. Activity + Lowres Fill (fill=true) : ~%s logical (~%s on 4K disk) | ~%,d files | ETA ~%s%n",
-                formatBytes(actLog), formatBytes(act4k), rep.activeHiresTiles + rep.lowresTiles, formatDurationSec(actFillEta));
+                formatBytes(actFillLog), formatBytes(actFill4k), rep.activeHiresTiles + rep.lowresTiles, formatDurationSec(actFillEta));
     }
 
     private static String formatBytes(double b) {

@@ -189,6 +189,8 @@ public class ActivityMaskScanner {
         public final long populatedChunkCount;
         public final long fullHiresTiles;
         public final long lowresTiles;
+        public final long activeLowresTiles;
+        public final double activeLowresFillRatio;
         public final long scanTimeMs;
         public final int threads;
         public final long minInhabitedTime;
@@ -208,6 +210,8 @@ public class ActivityMaskScanner {
                 long populatedChunkCount,
                 long fullHiresTiles,
                 long lowresTiles,
+                long activeLowresTiles,
+                double activeLowresFillRatio,
                 long scanTimeMs,
                 int threads,
                 long minInhabitedTime,
@@ -226,6 +230,8 @@ public class ActivityMaskScanner {
             this.populatedChunkCount = populatedChunkCount;
             this.fullHiresTiles = fullHiresTiles;
             this.lowresTiles = lowresTiles;
+            this.activeLowresTiles = activeLowresTiles;
+            this.activeLowresFillRatio = activeLowresFillRatio;
             this.scanTimeMs = scanTimeMs;
             this.threads = threads;
             this.minInhabitedTime = minInhabitedTime;
@@ -253,6 +259,32 @@ public class ActivityMaskScanner {
                 sampled.add(all.get(Math.min(all.size() - 1, (int) Math.floor(i * step))));
             }
             return sampled;
+        }
+
+        public List<Vector2i> sampleLowresCellTiles(Grid tileGrid, Grid lowresGrid, int maxLowresCells, int maxHiresTiles) {
+            if (maxLowresCells <= 0 || maxHiresTiles <= 0 || populatedHiresTiles.isEmpty()) return List.of();
+            Map<Long, List<Vector2i>> byLod1 = new java.util.TreeMap<>();
+            populatedHiresTiles.forEachChunk((tx, tz) -> {
+                int lx = lowresGrid.getCellX(tileGrid.getCellMinX(tx));
+                int lz = lowresGrid.getCellY(tileGrid.getCellMinY(tz));
+                long key = (((long) lx) << 32) | (lz & 0xFFFFFFFFL);
+                byLod1.computeIfAbsent(key, k -> new ArrayList<>()).add(new Vector2i(tx, tz));
+            });
+            if (byLod1.isEmpty()) return List.of();
+            List<List<Vector2i>> cells = new ArrayList<>(byLod1.values());
+            cells.sort((a, b) -> Integer.compare(b.size(), a.size()));
+            int pickCells = Math.min(maxLowresCells, cells.size());
+            List<Vector2i> result = new ArrayList<>(Math.min(maxHiresTiles, pickCells * 16));
+            double step = (double) cells.size() / (double) pickCells;
+            for (int i = 0; i < pickCells && result.size() < maxHiresTiles; i++) {
+                List<Vector2i> cell = cells.get(Math.min(cells.size() - 1, (int) Math.floor(i * step)));
+                cell.sort(Comparator.comparingInt(Vector2i::getX).thenComparingInt(Vector2i::getY));
+                for (Vector2i t : cell) {
+                    if (result.size() >= maxHiresTiles) break;
+                    result.add(t);
+                }
+            }
+            return result;
         }
     }
 
@@ -475,7 +507,7 @@ public class ActivityMaskScanner {
         if (!(world instanceof MCAWorld mcaWorld)) {
             Logger.global.logWarning("Estimate scan is only supported for MCA worlds.");
             return new ActivityScanReport(
-                    0, 0, 0, 0, 0, threads, minInhabitedTime, radiusBlocks,
+                    0, 0, 0, 0, 0, 0.0, 0, threads, minInhabitedTime, radiusBlocks,
                     0, 0, 0, 0, 0,
                     new long[PREVIEW_THRESHOLDS.length][PREVIEW_RADII.length],
                     new double[PREVIEW_THRESHOLDS.length][PREVIEW_RADII.length],
@@ -595,9 +627,16 @@ public class ActivityMaskScanner {
                 }
             }
             if (lowresBitmaps.length > 0) {
-                int ltx = lowresGrid.getCellX(cx * 16);
-                int ltz = lowresGrid.getCellY(cz * 16);
+                int bx = cx * 16;
+                int bz = cz * 16;
+                int ltx = lowresGrid.getCellX(bx);
+                int ltz = lowresGrid.getCellY(bz);
+                int px = Math.floorMod(bx, lowresTileSize);
+                int pz = Math.floorMod(bz, lowresTileSize);
                 lowresBitmaps[0].set(ltx, ltz);
+                if (px == 0) lowresBitmaps[0].set(ltx - 1, ltz);
+                if (pz == 0) lowresBitmaps[0].set(ltx, ltz - 1);
+                if (px == 0 && pz == 0) lowresBitmaps[0].set(ltx - 1, ltz - 1);
                 for (int l = 1; l < lowresBitmaps.length; l++) {
                     ltx = Math.floorDiv(ltx, lodFactor);
                     ltz = Math.floorDiv(ltz, lodFactor);
@@ -621,6 +660,65 @@ public class ActivityMaskScanner {
         RegionBitmap activeConfigTiles = intersectToHiresTiles(activeConfigChunks, populatedHiresTiles, tileGrid, chunkGrid);
         long activeHiresTiles = activeConfigTiles.count();
 
+        // Active-only lowres tiles (LOD 1..lodCount) & fill ratio for fill=false clean-void estimates
+        RegionBitmap[] activeLowresBitmaps = new RegionBitmap[lowresBitmaps.length];
+        for (int l = 0; l < activeLowresBitmaps.length; l++) activeLowresBitmaps[l] = new RegionBitmap();
+        long[] activeChunkInTiles = {0};
+        if (activeLowresBitmaps.length > 0 && !activeConfigTiles.isEmpty()) {
+            populated.forEachChunk((cx, cz) -> {
+                if (renderMask != null) {
+                    int bMinX = cx * 16;
+                    int bMinZ = cz * 16;
+                    if (renderMask.test(bMinX, Integer.MIN_VALUE, bMinZ, bMinX + 15, Integer.MAX_VALUE, bMinZ + 15) == de.bluecolored.bluemap.core.util.Tristate.FALSE) {
+                        return;
+                    }
+                }
+                int txMin = chunkGrid.getCellMinX(cx, tileGrid);
+                int txMax = chunkGrid.getCellMaxX(cx, tileGrid);
+                int tzMin = chunkGrid.getCellMinY(cz, tileGrid);
+                int tzMax = chunkGrid.getCellMaxY(cz, tileGrid);
+                boolean touchesActive = false;
+                outer:
+                for (int tx = txMin; tx <= txMax; tx++) {
+                    for (int tz = tzMin; tz <= tzMax; tz++) {
+                        if (activeConfigTiles.get(tx, tz)) {
+                            touchesActive = true;
+                            break outer;
+                        }
+                    }
+                }
+                if (!touchesActive) return;
+                activeChunkInTiles[0]++;
+                int bx = cx * 16;
+                int bz = cz * 16;
+                int ltx = lowresGrid.getCellX(bx);
+                int ltz = lowresGrid.getCellY(bz);
+                int px = Math.floorMod(bx, lowresTileSize);
+                int pz = Math.floorMod(bz, lowresTileSize);
+                activeLowresBitmaps[0].set(ltx, ltz);
+                if (px == 0) activeLowresBitmaps[0].set(ltx - 1, ltz);
+                if (pz == 0) activeLowresBitmaps[0].set(ltx, ltz - 1);
+                if (px == 0 && pz == 0) activeLowresBitmaps[0].set(ltx - 1, ltz - 1);
+                for (int l = 1; l < activeLowresBitmaps.length; l++) {
+                    ltx = Math.floorDiv(ltx, lodFactor);
+                    ltz = Math.floorDiv(ltz, lodFactor);
+                    activeLowresBitmaps[l].set(ltx, ltz);
+                }
+            });
+        }
+        long activeLowresTilesTotal = 0;
+        for (RegionBitmap lb : activeLowresBitmaps) activeLowresTilesTotal += lb.count();
+        double activeLowresFillRatio = 1.0;
+        if (lowresTilesTotal > 0 && activeLowresTilesTotal > 0 && popChunkCounter[0] > 0) {
+            double avgFullPerLod = (double) popChunkCounter[0] / (double) lowresTilesTotal;
+            double avgActivePerLod = (double) activeChunkInTiles[0] / (double) activeLowresTilesTotal;
+            if (avgFullPerLod > 0.0) {
+                activeLowresFillRatio = Math.max(0.05, Math.min(1.0, avgActivePerLod / avgFullPerLod));
+            }
+        } else if (activeLowresTilesTotal == 0) {
+            activeLowresFillRatio = 0.0;
+        }
+
         // Multi-threshold preview matrix: [4 thresholds][3 radii]
         long[][] prevActive = new long[PREVIEW_THRESHOLDS.length][PREVIEW_RADII.length];
         double[][] prevPct = new double[PREVIEW_THRESHOLDS.length][PREVIEW_RADII.length];
@@ -643,6 +741,8 @@ public class ActivityMaskScanner {
                 popChunkCounter[0],
                 fullHiresTiles,
                 lowresTilesTotal,
+                activeLowresTilesTotal,
+                activeLowresFillRatio,
                 dtMs,
                 threads,
                 minInhabitedTime,

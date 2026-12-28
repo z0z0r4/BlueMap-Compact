@@ -155,9 +155,14 @@ public class LowresLayer {
             return false;
         }
 
-        // save the tile
+        // save or delete empty tile (still cascade to nextLayer so higher LODs clear themselves)
         try {
-            storage.write(tilePos.getX(), tilePos.getY(), (OutputStream out) -> tile.save(out, format));
+            if (tile.isEmpty()) {
+                storage.delete(tilePos.getX(), tilePos.getY());
+                tile.clearModified();
+            } else {
+                storage.write(tilePos.getX(), tilePos.getY(), (OutputStream out) -> tile.save(out, format));
+            }
         } catch (Exception e) {
             tile.markModified();
             Logger.global.logError("Failed to save tile " + tilePos + " (lod: " + lod + ")", e);

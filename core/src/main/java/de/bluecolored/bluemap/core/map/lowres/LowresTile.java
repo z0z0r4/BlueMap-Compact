@@ -29,6 +29,7 @@ import de.bluecolored.bluemap.core.util.math.Color;
 import lombok.Getter;
 
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -85,6 +86,37 @@ public class LowresTile {
 
     public void markModified() {
         modified = true;
+    }
+
+    public void clearModified() {
+        modified = false;
+    }
+
+    /**
+     * Returns true iff every color pixel in the top half of this lowres tile is fully transparent.
+     */
+    public boolean isEmpty() {
+        lock.readLock().lock();
+        try {
+            int w = size.getX();
+            int h = size.getY();
+            if (texture.getRaster().getDataBuffer() instanceof DataBufferInt dbi) {
+                int[] data = dbi.getData();
+                int len = w * h;
+                for (int i = 0; i < len; i++) {
+                    if ((data[i] >>> 24) != 0) return false;
+                }
+                return true;
+            }
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    if ((texture.getRGB(x, y) >>> 24) != 0) return false;
+                }
+            }
+            return true;
+        } finally {
+            lock.readLock().unlock();
+        }
     }
 
     public Color getColor(int x, int z, Color target) {
