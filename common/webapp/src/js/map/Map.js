@@ -247,15 +247,15 @@ export class Map {
 			const scale = Math.pow(this.data.lowres.lodFactor, lod - 1);
 			const lowresX = Math.floor(x / (this.data.lowres.tileSize.x * scale));
 			const lowresZ = Math.floor(z / (this.data.lowres.tileSize.z * scale));
-			const lowresViewX = Math.floor(lowresViewDistance / this.data.lowres.tileSize.x);
-			const lowresViewZ = Math.floor(lowresViewDistance / this.data.lowres.tileSize.z);
+			const lowresViewX = lowresViewDistance <= 0 ? 0 : Math.ceil(lowresViewDistance / this.data.lowres.tileSize.x);
+			const lowresViewZ = lowresViewDistance <= 0 ? 0 : Math.ceil(lowresViewDistance / this.data.lowres.tileSize.z);
 			this.lowresTileManager[i].loadAroundTile(lowresX, lowresZ, lowresViewX, lowresViewZ);
 		}
 
 		const hiresX = Math.floor((x - this.data.hires.translate.x) / this.data.hires.tileSize.x);
 		const hiresZ = Math.floor((z - this.data.hires.translate.z) / this.data.hires.tileSize.z);
-		const hiresViewX = Math.floor(hiresViewDistance / this.data.hires.tileSize.x);
-		const hiresViewZ = Math.floor(hiresViewDistance / this.data.hires.tileSize.z);
+		const hiresViewX = hiresViewDistance <= 0 ? 0 : Math.ceil(hiresViewDistance / this.data.hires.tileSize.x);
+		const hiresViewZ = hiresViewDistance <= 0 ? 0 : Math.ceil(hiresViewDistance / this.data.hires.tileSize.z);
 		this.hiresTileManager.loadAroundTile(hiresX, hiresZ, hiresViewX, hiresViewZ);
 	}
 
