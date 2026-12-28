@@ -437,25 +437,49 @@ export class Map {
 	terrainHeightAt(x, z) {
 		if (!this.isLoaded) return false;
 
-		this.raycaster.set(
-			new Vector3(x, 300, z), // ray-start
-			new Vector3(0, -1, 0) // ray-direction
-		);
-		this.raycaster.near = 1;
-		this.raycaster.far = 300;
-		this.raycaster.layers.enableAll();
-
-		let hiresTileHash = hashTile(Math.floor((x - this.data.hires.translate.x) / this.data.hires.tileSize.x), Math.floor((z - this.data.hires.translate.z) / this.data.hires.tileSize.z));
+		const tsx = this.data.hires.tileSize.x | 0;
+		const tsz = this.data.hires.tileSize.z | 0;
+		const hTileX = Math.floor((x - this.data.hires.translate.x) / tsx);
+		const hTileZ = Math.floor((z - this.data.hires.translate.z) / tsz);
+		let hiresTileHash = hashTile(hTileX, hTileZ);
 		let tile = this.hiresTileManager.tiles.get(hiresTileHash);
 
-		if (tile?.model) {
-			try {
-				let intersects = this.raycaster.intersectObjects([tile.model]);
-				if (intersects.length > 0) {
-					return intersects[0].point.y;
+		if (tile?.model?.geometry) {
+			const geom = tile.model.geometry;
+			let hm = geom.userData?.heightMap;
+			if (!hm) {
+				// Lazy one-time heightMap build for upstream PRBM tiles (avoids brute-force Raycaster).
+				const data = new Float32Array(tsx * tsz);
+				data.fill(-Infinity);
+				const posAttr = geom.attributes?.position;
+				if (posAttr?.array) {
+					const pos = posAttr.array;
+					for (let i = 0; i + 8 < pos.length; i += 9) {
+						const x0 = pos[i],     y0 = pos[i + 1], z0 = pos[i + 2];
+						const x1 = pos[i + 3], y1 = pos[i + 4], z1 = pos[i + 5];
+						const x2 = pos[i + 6], y2 = pos[i + 7], z2 = pos[i + 8];
+						const maxY = Math.max(y0, y1, y2);
+						const ix0 = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
+						const ix1 = Math.min(tsx - 1, Math.floor(Math.max(x0, x1, x2)));
+						const iz0 = Math.max(0, Math.floor(Math.min(z0, z1, z2)));
+						const iz1 = Math.min(tsz - 1, Math.floor(Math.max(z0, z1, z2)));
+						for (let hz = iz0; hz <= iz1; hz++) {
+							const row = hz * tsx;
+							for (let hx = ix0; hx <= ix1; hx++) {
+								if (maxY > data[row + hx]) data[row + hx] = maxY;
+							}
+						}
+					}
 				}
-			} catch (ignore) {
-				//empty
+				hm = { data, width: tsx, height: tsz };
+				geom.userData = geom.userData || {};
+				geom.userData.heightMap = hm;
+			}
+			const lx = Math.floor(x - this.data.hires.translate.x - hTileX * tsx);
+			const lz = Math.floor(z - this.data.hires.translate.z - hTileZ * tsz);
+			if (lx >= 0 && lx < hm.width && lz >= 0 && lz < hm.height) {
+				const h = hm.data[lz * hm.width + lx];
+				if (Number.isFinite(h)) return h;
 			}
 		}
 
@@ -465,7 +489,7 @@ export class Map {
 			const scaledTileSize = {
 				x: this.data.lowres.tileSize.x * scale,
 				z: this.data.lowres.tileSize.z * scale
-			}
+			};
 			const tileX = Math.floor(x / scaledTileSize.x);
 			const tileZ = Math.floor(z / scaledTileSize.z);
 			let lowresTileHash = hashTile(tileX, tileZ);
@@ -476,16 +500,36 @@ export class Map {
 			const texture = tile.model.material.uniforms?.textureImage?.value?.image;
 			if (texture == null) continue;
 
-			const color = getPixel(texture, x - tileX * scaledTileSize.x, z - tileZ * scaledTileSize.z + this.data.lowres.tileSize.z + 1);
+			const lrW = this.data.lowres.tileSize.x + 1;
+			const lrH = this.data.lowres.tileSize.z + 1;
+			const px = Math.floor(x - tileX * scaledTileSize.x);
+			const py = Math.floor(z - tileZ * scaledTileSize.z);
+			if (px >= 0 && px < lrW && py >= 0 && py < lrH) {
+				tile.model.userData = tile.model.userData || {};
+				let cache = tile.model.userData.heightCache;
+				if (!cache) {
+					cache = new Int32Array(lrW * lrH);
+					cache.fill(-32768);
+					tile.model.userData.heightCache = cache;
+				}
+				const cIdx = py * lrW + px;
+				const cached = cache[cIdx];
+				if (cached !== -32768) return cached;
 
+				const color = getPixel(texture, px, py + lrH);
+				let heightUnsigned = color[1] * 256.0 + color[2];
+				const h = heightUnsigned >= 32768.0 ? -(65535.0 - heightUnsigned) : heightUnsigned;
+				cache[cIdx] = h | 0;
+				return h;
+			}
+
+			const color = getPixel(texture, x - tileX * scaledTileSize.x, z - tileZ * scaledTileSize.z + lrH);
 			let heightUnsigned = color[1] * 256.0 + color[2];
 			if (heightUnsigned >= 32768.0) {
 				return -(65535.0 - heightUnsigned);
 			} else {
 				return heightUnsigned;
 			}
-
-
 		}
 
 		return false;

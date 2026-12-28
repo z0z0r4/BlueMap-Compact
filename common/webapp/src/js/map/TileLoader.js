@@ -150,8 +150,13 @@ export class TileLoader {
                         let anchorZ = tileZ * tileSize.z + translate.z;
 
                         let geometry = this.hiresFormat === "bmt"
-                            ? this.bufferGeometryLoader.parse(data, 0, anchorX, anchorZ)
+                            ? await this.bufferGeometryLoader.parseAsync(data, 0, anchorX, anchorZ, tileSize.x, tileSize.z)
                             : this.bufferGeometryLoader.parse(data);
+                        if (cancelCheck()){
+                            geometry.dispose();
+                            reject({status: "cancelled"});
+                            return;
+                        }
 
                         let object = new Mesh(geometry, this.material);
                         object.position.set(anchorX, 0, anchorZ);
