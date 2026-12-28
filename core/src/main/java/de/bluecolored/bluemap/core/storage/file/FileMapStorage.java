@@ -25,6 +25,7 @@
 package de.bluecolored.bluemap.core.storage.file;
 
 import com.github.benmanes.caffeine.cache.LoadingCache;
+import de.bluecolored.bluemap.core.map.hires.HiresFormat;
 import de.bluecolored.bluemap.core.map.lowres.LowresFormat;
 import de.bluecolored.bluemap.core.storage.GridStorage;
 import de.bluecolored.bluemap.core.storage.ItemStorage;
@@ -52,6 +53,7 @@ public class FileMapStorage implements MapStorage {
     private final Compression compression;
     private final boolean atomic;
     private final LowresFormat lowresFormat;
+    private final HiresFormat hiresFormat;
 
     private final GridStorage hiresGridStorage;
     private final LoadingCache<Integer, GridStorage> lowresGridStorages;
@@ -60,18 +62,23 @@ public class FileMapStorage implements MapStorage {
     private final GridStorage regionStateStorage;
 
     public FileMapStorage(Path root, Compression compression, boolean atomic) {
-        this(root, compression, atomic, LowresFormat.PNG);
+        this(root, compression, atomic, LowresFormat.PNG, HiresFormat.BMT);
     }
 
     public FileMapStorage(Path root, Compression compression, boolean atomic, LowresFormat lowresFormat) {
+        this(root, compression, atomic, lowresFormat, HiresFormat.BMT);
+    }
+
+    public FileMapStorage(Path root, Compression compression, boolean atomic, LowresFormat lowresFormat, HiresFormat hiresFormat) {
         this.root = root;
         this.compression = compression;
         this.atomic = atomic;
         this.lowresFormat = lowresFormat != null ? lowresFormat : LowresFormat.PNG;
+        this.hiresFormat = hiresFormat != null ? hiresFormat : HiresFormat.BMT;
 
         this.hiresGridStorage = new FileGridStorage(
                 root.resolve(TILES_PATH).resolve("0"),
-                ".prbm" + compression.getFileSuffix(),
+                this.hiresFormat.getFileSuffix() + compression.getFileSuffix(),
                 compression,
                 atomic
         );
@@ -114,6 +121,11 @@ public class FileMapStorage implements MapStorage {
     @Override
     public GridStorage lowresTiles(int lod) {
         return lowresGridStorages.get(lod);
+    }
+
+    @Override
+    public HiresFormat getHiresFormat() {
+        return hiresFormat;
     }
 
     @Override

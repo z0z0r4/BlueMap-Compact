@@ -70,11 +70,12 @@ public interface RenderSettings {
     }
 
     /**
-     * When true, omits per-vertex ambient occlusion from PRBM v4 tiles and lets the browser
-     * reconstruct AO from the voxel occluder grid (compact mode). When false, writes lossless PRBM v4.
+     * When true (e.g. {@link HiresFormat#BMT}), enables the compact client-side pipeline:
+     * skips server-side {@code testAo()} and keeps {@code isRandomOffset()} unbaked via sunlight bit 4.
+     * When false (e.g. {@link HiresFormat#PRBM}), produces 100% upstream-compatible PRBM v1 geometry.
      */
-    default boolean isHiresClientAo() {
-        return true;
+    default boolean isCompactClientPipeline() {
+        return false;
     }
 
     Mask getRenderMask();

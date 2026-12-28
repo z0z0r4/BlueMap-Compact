@@ -23,7 +23,7 @@ public final class TopOnlyRenderSettings implements RenderSettings {
     @Override public boolean isRenderEdges() { return delegate.isRenderEdges(); }
     @Override public int getEdgeLightStrength() { return delegate.getEdgeLightStrength(); }
     @Override public boolean isIgnoreMissingLightData() { return delegate.isIgnoreMissingLightData(); }
-    @Override public boolean isHiresClientAo() { return delegate.isHiresClientAo(); }
+    @Override public boolean isCompactClientPipeline() { return delegate.isCompactClientPipeline(); }
     @Override public boolean isSaveHiresLayer() { return false; }
     @Override public boolean isRenderTopOnly() { return true; }
     @Override public Mask getRenderMask() { return Mask.ALL; }

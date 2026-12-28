@@ -130,10 +130,13 @@ public class ResourceModelRenderer implements BlockRenderer {
         if (variant.isTransformed())
             blockModel.transform(variant.getTransformMatrix());
 
-        // Random plant offset is intentionally NOT baked into vertex positions so exported
-        // models remain canonical and highly compressible; the webapp restores the exact same
-        // deterministic hashToFloat(x, z, seed) offset on the GPU.
-        // See: TileLoader.js (restored via sunlight bit 4 flag)
+        // In compact client pipeline (BMT), keep random plant offset unbaked via sunlight bit 4
+        // so templates stay canonical; in upstream PRBM mode, bake it directly into vertices.
+        if (!renderSettings.isCompactClientPipeline() && block.getProperties().isRandomOffset()) {
+            float dx = (hashToFloat(block.getX(), block.getZ(), 123984L) - 0.5f) * 0.75f;
+            float dz = (hashToFloat(block.getX(), block.getZ(), 345542L) - 0.5f) * 0.75f;
+            blockModel.translate(dx, 0f, dz);
+        }
 
     }
 
@@ -308,14 +311,16 @@ public class ResourceModelRenderer implements BlockRenderer {
         tileModel.setBlocklight(face1, emissiveBlockLight);
         tileModel.setBlocklight(face2, emissiveBlockLight);
 
-        // ####### sunlight (bit 4 flags randomOffset blocks for client-side restoration)
-        int encodedSunLight = block.getProperties().isRandomOffset() ? (sunLight | 0x10) : sunLight;
+        // ####### sunlight (bit 4 flags randomOffset blocks in compact BMT pipeline only)
+        int encodedSunLight = (renderSettings.isCompactClientPipeline() && block.getProperties().isRandomOffset())
+                ? (sunLight | 0x10)
+                : sunLight;
         tileModel.setSunlight(face1, encodedSunLight);
         tileModel.setSunlight(face2, encodedSunLight);
 
-        // ######## AO (skipped when hires-client-ao=true: PRBM v4 omits wire AO & reconstructs on client)
+        // ######## AO (skipped when compact client pipeline is active: BMT reconstructs AO on client)
         float ao0 = 1f, ao1 = 1f, ao2 = 1f, ao3 = 1f;
-        if (!renderSettings.isHiresClientAo() && modelResource.isAmbientocclusion()){
+        if (!renderSettings.isCompactClientPipeline() && modelResource.isAmbientocclusion()){
             ao0 = testAo(c0, faceDir);
             ao1 = testAo(c1, faceDir);
             ao2 = testAo(c2, faceDir);

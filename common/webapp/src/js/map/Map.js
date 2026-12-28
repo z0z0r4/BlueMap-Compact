@@ -196,7 +196,8 @@ export class Map {
 				this.data.hires = {
 					tileSize: {...this.data.hires.tileSize, ...vecArrToObj(worldSettings.hires.tileSize, true)},
 					scale: {...this.data.hires.scale, ...vecArrToObj(worldSettings.hires.scale, true)},
-					translate: {...this.data.hires.translate, ...vecArrToObj(worldSettings.hires.translate, true)}
+					translate: {...this.data.hires.translate, ...vecArrToObj(worldSettings.hires.translate, true)},
+					format: worldSettings.hires.format !== undefined ? worldSettings.hires.format : "prbm"
 				};
 				this.data.lowres = {
 					tileSize: {...this.data.lowres.tileSize, ...vecArrToObj(worldSettings.lowres.tileSize, true)},

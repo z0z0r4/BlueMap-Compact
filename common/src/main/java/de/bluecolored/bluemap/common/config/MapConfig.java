@@ -86,8 +86,6 @@ public class MapConfig implements MapSettings {
 
     private boolean lowresFillMasked = false;
 
-    private boolean hiresClientAo = true;
-
     private boolean renderEdges = true;
     private int edgeLightStrength = 15;
 

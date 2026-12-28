@@ -25,6 +25,7 @@
 package de.bluecolored.bluemap.common.config.storage;
 
 import de.bluecolored.bluemap.common.config.ConfigurationException;
+import de.bluecolored.bluemap.core.map.hires.HiresFormat;
 import de.bluecolored.bluemap.core.map.lowres.LowresFormat;
 import de.bluecolored.bluemap.core.storage.compression.Compression;
 import de.bluecolored.bluemap.core.storage.file.FileStorage;
@@ -41,6 +42,7 @@ public class FileConfig extends StorageConfig {
     private Path root = Path.of("bluemap", "web", "maps");
     private String compression = Compression.GZIP.getKey().getFormatted();
     private String lowresFormat = LowresFormat.PNG.getKey().getFormatted();
+    private String hiresFormat = HiresFormat.BMT.getKey().getFormatted();
     private boolean atomic = true;
 
     public Compression getCompression() throws ConfigurationException {
@@ -51,9 +53,13 @@ public class FileConfig extends StorageConfig {
         return parseKey(LowresFormat.REGISTRY, lowresFormat, "lowres-format");
     }
 
+    public HiresFormat getHiresFormat() throws ConfigurationException {
+        return parseKey(HiresFormat.REGISTRY, hiresFormat, "hires-format");
+    }
+
     @Override
     public FileStorage createStorage() throws ConfigurationException {
-        return new FileStorage(root, getCompression(), atomic, getLowresFormat());
+        return new FileStorage(root, getCompression(), atomic, getLowresFormat(), getHiresFormat());
     }
 
 }

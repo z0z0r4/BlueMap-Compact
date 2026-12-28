@@ -48,6 +48,7 @@ import de.bluecolored.bluemap.core.map.ActivityMaskScanner;
 import de.bluecolored.bluemap.core.map.BmMap;
 import de.bluecolored.bluemap.core.map.TextureGallery;
 import de.bluecolored.bluemap.core.map.hires.HiresModelManager;
+import de.bluecolored.bluemap.core.map.hires.HiresFormat;
 import de.bluecolored.bluemap.core.map.lowres.LowresFormat;
 import de.bluecolored.bluemap.core.map.lowres.LowresTileManager;
 import de.bluecolored.bluemap.core.map.mask.Mask;
@@ -664,7 +665,7 @@ public class BlueMapCLI {
             boolean measured = false;
             double hiresRate = (Math.max(1, threads) * 2.5) / areaScale;
             double topOnlyRate = (Math.max(1, threads) * 11.25) / areaScale;
-            double avgHiresBytes = (mapConfig.isHiresClientAo() ? 2_800.0 : 4_800.0) * areaScale;
+            double avgHiresBytes = (tileSize / 32.0) * (tileSize / 32.0) * 3_200.0;
             double avgHiresDisk4k = Math.ceil(avgHiresBytes / 4096.0) * 4096.0;
             int actualSample = 0;
 
@@ -680,17 +681,19 @@ public class BlueMapCLI {
                     StorageConfig stCfg = blueMap.getConfig().getStorageConfigs().get(mapConfig.getStorage());
                     Compression comp = Compression.GZIP;
                     LowresFormat lrFmt = LowresFormat.PNG;
+                    HiresFormat hrFmt = HiresFormat.BMT;
                     if (stCfg instanceof FileConfig fc) {
                         comp = fc.getCompression();
                         lrFmt = fc.getLowresFormat();
+                        hrFmt = fc.getHiresFormat();
                     } else if (stCfg instanceof SQLConfig sc) {
                         comp = sc.getCompression();
                     }
 
-                    FileMapStorage tempStorage = new FileMapStorage(tempDir.resolve(mapId), comp, false, lrFmt);
+                    FileMapStorage tempStorage = new FileMapStorage(tempDir.resolve(mapId), comp, false, lrFmt, hrFmt);
                     TextureGallery gallery = new TextureGallery();
                     gallery.put(resourcePack.getTextures());
-                    HiresModelManager hmm = new HiresModelManager(world, tempStorage.hiresTiles(), resourcePack, gallery, mapConfig, tileGrid);
+                    HiresModelManager hmm = new HiresModelManager(world, tempStorage.hiresTiles(), resourcePack, gallery, mapConfig, tileGrid, hrFmt);
                     LowresTileManager ltm = new LowresTileManager(tempStorage, new Grid(mapConfig.getLowresTileSize()), mapConfig.getLodCount(), mapConfig.getLodFactor());
 
                     List<Vector2i> sampleTiles = rep.sampleHiresTiles(benchmarkSample, mapConfig.isActivityMaskEnabled());

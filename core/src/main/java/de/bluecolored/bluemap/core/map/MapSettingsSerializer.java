@@ -54,6 +54,7 @@ public class MapSettingsSerializer implements JsonSerializer<BmMap> {
         hires.add("tileSize", context.serialize(hiresTileSize));
         hires.add("scale", context.serialize(Vector2i.ONE));
         hires.add("translate", context.serialize(gridOrigin));
+        hires.add("format", context.serialize(map.getHiresModelManager().getFormat().getId()));
         root.add("hires", hires);
 
         // lowres

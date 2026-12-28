@@ -24,6 +24,7 @@
  */
 package de.bluecolored.bluemap.core.storage;
 
+import de.bluecolored.bluemap.core.map.hires.HiresFormat;
 import de.bluecolored.bluemap.core.map.lowres.LowresFormat;
 
 import java.io.IOException;
@@ -40,6 +41,13 @@ public interface MapStorage {
      * Returns the {@link GridStorage} holding the maps lowres-tiles of the given lod level
      */
     GridStorage lowresTiles(int lod);
+
+    /**
+     * Returns the 3D model format used for hires-tiles (e.g. {@link HiresFormat#BMT} or {@link HiresFormat#PRBM}).
+     */
+    default HiresFormat getHiresFormat() {
+        return HiresFormat.PRBM;
+    }
 
     /**
      * Returns the image format used for lowres-tiles (e.g. {@link LowresFormat#PNG}).

@@ -25,6 +25,7 @@
 import {pathFromCoords} from "../util/Utils";
 import {BufferGeometryLoader, Mesh, Material} from "three";
 import {PRBMLoader} from "./hires/PRBMLoader";
+import {BMTLoader} from "./hires/BMTLoader";
 import {RevalidatingFileLoader} from "../util/RevalidatingFileLoader";
 
 const RANDOM_OFFSET_FLAG = 0x10;
@@ -114,11 +115,13 @@ export class TileLoader {
         this.fileLoader.setClientDecompression(clientDecompression);
         this.clientDecompression = clientDecompression;
 
-        this.bufferGeometryLoader = new PRBMLoader();
+        this.hiresFormat = (tileSettings && tileSettings.format) ? tileSettings.format : "prbm";
+        this.bufferGeometryLoader = this.hiresFormat === "bmt" ? new BMTLoader() : new PRBMLoader();
     }
 
     load = (tileX, tileZ, cancelCheck = () => false, force = false) => {
-        let tileUrl = this.tilePath + pathFromCoords(tileX, tileZ) + '.prbm';
+        let ext = this.hiresFormat === "bmt" ? ".bmt" : ".prbm";
+        let tileUrl = this.tilePath + pathFromCoords(tileX, tileZ) + ext;
         if (this.clientDecompression) {
             tileUrl += '.gz';
         }
@@ -146,11 +149,9 @@ export class TileLoader {
                         let anchorX = tileX * tileSize.x + translate.x;
                         let anchorZ = tileZ * tileSize.z + translate.z;
 
-                        let geometry = this.bufferGeometryLoader.parse(data, 0, anchorX, anchorZ);
-                        let version = data && data.byteLength > 0 ? new Uint8Array(data, 0, 1)[0] : 0;
-                        if (version !== 3 && version !== 4) {
-                            applyRandomOffsets(geometry, anchorX, anchorZ);
-                        }
+                        let geometry = this.hiresFormat === "bmt"
+                            ? this.bufferGeometryLoader.parse(data, 0, anchorX, anchorZ)
+                            : this.bufferGeometryLoader.parse(data);
 
                         let object = new Mesh(geometry, this.material);
                         object.position.set(anchorX, 0, anchorZ);

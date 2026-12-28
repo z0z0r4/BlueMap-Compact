@@ -118,7 +118,8 @@ public class BmMap {
                 this.resourcePack,
                 this.textureGallery,
                 settings,
-                new Grid(settings.getHiresTileSize(), 2)
+                new Grid(settings.getHiresTileSize(), 2),
+                storage.getHiresFormat()
         );
 
         this.activityMask = settings.isActivityMaskEnabled()
