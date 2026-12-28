@@ -233,7 +233,8 @@ public class BlueMapService implements Closeable {
                     world,
                     storage.map(id),
                     getOrLoadResourcePack(),
-                    mapConfig
+                    mapConfig,
+                    getConfig().getCoreConfig().resolveRenderThreadCount()
             );
             maps.put(id, map);
 

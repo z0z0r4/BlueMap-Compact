@@ -853,9 +853,12 @@ public class BlueMapCLI {
         double activePct = rep.fullHiresTiles > 0 ? (100.0 * rep.activeHiresTiles / rep.fullHiresTiles) : 0.0;
         String minLabel = formatTicksShort(rep.minInhabitedTime);
 
+        String regionsStr = (rep.totalDirRegionCount > rep.regionCount)
+                ? String.format("%,d / %,d in dir", rep.regionCount, rep.totalDirRegionCount)
+                : String.format("%,d", rep.regionCount);
         System.out.printf("=== Estimate: %s (%s) ===%n", mapId, worldPath);
-        System.out.printf("Regions: %,d | Populated Chunks: %,d | Full Hires Tiles (%dx%d): %,d | Lowres Tiles: %,d (active-only: %,d)%n",
-                rep.regionCount, rep.populatedChunkCount, tileSize, tileSize, rep.fullHiresTiles, rep.lowresTiles, rep.activeLowresTiles);
+        System.out.printf("Regions: %s | Populated Chunks: %,d | Full Hires Tiles (%dx%d): %,d | Lowres Tiles: %,d (active-only: %,d)%n",
+                regionsStr, rep.populatedChunkCount, tileSize, tileSize, rep.fullHiresTiles, rep.lowresTiles, rep.activeLowresTiles);
         System.out.printf("Pre-Scan Time: %.2f s (%d threads, availableProcessors=%d)%n",
                 preScanSec, threads, Runtime.getRuntime().availableProcessors());
         if (measured) {

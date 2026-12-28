@@ -5,6 +5,7 @@ import de.bluecolored.bluemap.core.logger.Logger;
 import de.bluecolored.bluemap.core.map.mask.Mask;
 import de.bluecolored.bluemap.core.storage.compression.Compression;
 import de.bluecolored.bluemap.core.util.Grid;
+import de.bluecolored.bluemap.core.util.Tristate;
 import de.bluecolored.bluemap.core.world.World;
 import de.bluecolored.bluemap.core.world.mca.MCAWorld;
 import de.bluecolored.bluenbt.BlueNBT;
@@ -186,6 +187,7 @@ public class ActivityMaskScanner {
      */
     public static final class ActivityScanReport {
         public final int regionCount;
+        public final int totalDirRegionCount;
         public final long populatedChunkCount;
         public final long fullHiresTiles;
         public final long lowresTiles;
@@ -207,6 +209,7 @@ public class ActivityMaskScanner {
 
         public ActivityScanReport(
                 int regionCount,
+                int totalDirRegionCount,
                 long populatedChunkCount,
                 long fullHiresTiles,
                 long lowresTiles,
@@ -227,6 +230,7 @@ public class ActivityMaskScanner {
                 RegionBitmap activeHiresTileBitmap
         ) {
             this.regionCount = regionCount;
+            this.totalDirRegionCount = totalDirRegionCount;
             this.populatedChunkCount = populatedChunkCount;
             this.fullHiresTiles = fullHiresTiles;
             this.lowresTiles = lowresTiles;
@@ -415,12 +419,44 @@ public class ActivityMaskScanner {
         return dilated;
     }
 
+    static boolean isRegionWithinExpandedMask(int rx, int rz, @Nullable Mask renderMask, int expandBlocks) {
+        if (renderMask == null) return true;
+        int e = Math.max(0, expandBlocks);
+        long minX = (long) rx * 512L - e;
+        long minZ = (long) rz * 512L - e;
+        long maxX = (long) rx * 512L + 511L + e;
+        long maxZ = (long) rz * 512L + 511L + e;
+        return renderMask.test(
+                (int) Math.max(Integer.MIN_VALUE, minX), Integer.MIN_VALUE, (int) Math.max(Integer.MIN_VALUE, minZ),
+                (int) Math.min(Integer.MAX_VALUE, maxX), Integer.MAX_VALUE, (int) Math.min(Integer.MAX_VALUE, maxZ)
+        ) != Tristate.FALSE;
+    }
+
+    private static List<Path> filterRegionFiles(List<Path> files, @Nullable Mask renderMask, int expandBlocks) {
+        if (renderMask == null || files.isEmpty()) return files;
+        List<Path> filtered = new ArrayList<>(files.size());
+        for (Path p : files) {
+            Matcher m = REGION_FILE_PATTERN.matcher(p.getFileName().toString());
+            if (!m.matches()) continue;
+            int rx = Integer.parseInt(m.group(1));
+            int rz = Integer.parseInt(m.group(2));
+            if (isRegionWithinExpandedMask(rx, rz, renderMask, expandBlocks)) {
+                filtered.add(p);
+            }
+        }
+        return filtered;
+    }
+
     public static ActivityMaskScanner scan(World world, long minInhabitedTime, int radiusBlocks) {
         int threads = Math.max(1, Runtime.getRuntime().availableProcessors() / 2);
-        return scan(world, minInhabitedTime, radiusBlocks, threads);
+        return scan(world, null, minInhabitedTime, radiusBlocks, threads);
     }
 
     public static ActivityMaskScanner scan(World world, long minInhabitedTime, int radiusBlocks, int threadCount) {
+        return scan(world, null, minInhabitedTime, radiusBlocks, threadCount);
+    }
+
+    public static ActivityMaskScanner scan(World world, @Nullable Mask renderMask, long minInhabitedTime, int radiusBlocks, int threadCount) {
         if (!(world instanceof MCAWorld mcaWorld)) {
             Logger.global.logWarning("Activity mask is only supported for MCA worlds; skipping.");
             return new ActivityMaskScanner(new RegionBitmap(), new RegionBitmap(), radiusBlocks);
@@ -429,15 +465,19 @@ public class ActivityMaskScanner {
         long t0 = System.nanoTime();
         Path dimDir = mcaWorld.getDimensionFolder();
         int threads = Math.max(1, threadCount);
+        int expandBlocks = Math.max(0, radiusBlocks);
 
         RegionBitmap seeds = new RegionBitmap();
         AtomicLong inhabCount = new AtomicLong();
         AtomicLong poiCount = new AtomicLong();
         AtomicLong beCount = new AtomicLong();
+        int scannedRegions = 0;
+        int totalDirRegions = 0;
 
         Path poiDir = dimDir.resolve("poi");
         if (Files.isDirectory(poiDir)) {
-            scanRegionDirParallel(poiDir, threads, (rx, rz, lx, lz, nbtData, blueNBT) -> {
+            List<Path> poiFiles = filterRegionFiles(listRegionFiles(poiDir), renderMask, expandBlocks);
+            scanRegionFilesParallel(poiFiles, threads, (rx, rz, lx, lz, nbtData, blueNBT) -> {
                 try (InputStream in = nbtData) {
                     Object parsed = blueNBT.read(in, Object.class);
                     if (hasPlayerPoi(parsed)) {
@@ -452,7 +492,11 @@ public class ActivityMaskScanner {
 
         Path regionDir = dimDir.resolve("region");
         if (Files.isDirectory(regionDir)) {
-            scanRegionDirParallel(regionDir, threads, (rx, rz, lx, lz, nbtData, blueNBT) -> {
+            List<Path> allRegionFiles = listRegionFiles(regionDir);
+            totalDirRegions = allRegionFiles.size();
+            List<Path> rfiles = filterRegionFiles(allRegionFiles, renderMask, expandBlocks);
+            scannedRegions = rfiles.size();
+            scanRegionFilesParallel(rfiles, threads, (rx, rz, lx, lz, nbtData, blueNBT) -> {
                 try (InputStream in = nbtData) {
                     Object parsed = blueNBT.read(in, Object.class);
                     if (!(parsed instanceof Map<?, ?> map)) return;
@@ -481,8 +525,8 @@ public class ActivityMaskScanner {
         RegionBitmap active = dilateEuclidean(seeds, radiusBlocks);
         long dtMs = (System.nanoTime() - t0) / 1_000_000L;
         Logger.global.logInfo(String.format(
-                "ActivityMaskScanner: %d seed chunks (inhabited=%d, poi=%d, player_be=%d) -> %d active chunks (R=%d) in %d ms (%d threads)",
-                seeds.count(), inhabCount.get(), poiCount.get(), beCount.get(), active.count(), radiusBlocks, dtMs, threads
+                "ActivityMaskScanner: %d seed chunks (inhabited=%d, poi=%d, player_be=%d) -> %d active chunks (R=%d), scanned %d / %d regions in %d ms (%d threads)",
+                seeds.count(), inhabCount.get(), poiCount.get(), beCount.get(), active.count(), radiusBlocks, scannedRegions, totalDirRegions, dtMs, threads
         ));
         return new ActivityMaskScanner(seeds, active, radiusBlocks);
     }
@@ -507,7 +551,7 @@ public class ActivityMaskScanner {
         if (!(world instanceof MCAWorld mcaWorld)) {
             Logger.global.logWarning("Estimate scan is only supported for MCA worlds.");
             return new ActivityScanReport(
-                    0, 0, 0, 0, 0, 0.0, 0, threads, minInhabitedTime, radiusBlocks,
+                    0, 0, 0, 0, 0, 0, 0.0, 0, threads, minInhabitedTime, radiusBlocks,
                     0, 0, 0, 0, 0,
                     new long[PREVIEW_THRESHOLDS.length][PREVIEW_RADII.length],
                     new double[PREVIEW_THRESHOLDS.length][PREVIEW_RADII.length],
@@ -541,15 +585,22 @@ public class ActivityMaskScanner {
         RegionBitmap[] inhabPrev = new RegionBitmap[PREVIEW_THRESHOLDS.length];
         for (int i = 0; i < inhabPrev.length; i++) inhabPrev[i] = new RegionBitmap();
 
-        AtomicLong regionFiles = new AtomicLong();
+        AtomicLong totalDirRegions = new AtomicLong();
+        AtomicLong scannedRegions = new AtomicLong();
         AtomicLong inhabCount = new AtomicLong();
         AtomicLong poiCount = new AtomicLong();
         AtomicLong beCount = new AtomicLong();
 
-        // 1. Scan poi/*.mca in parallel
+        int expandBlocks = Math.max(0, radiusBlocks);
+        for (int r : PREVIEW_RADII) {
+            if (r > expandBlocks) expandBlocks = r;
+        }
+
+        // 1. Scan poi/*.mca in parallel (pre-filtered by expanded renderMask)
         Path poiDir = dimDir.resolve("poi");
         if (Files.isDirectory(poiDir)) {
-            scanRegionDirParallel(poiDir, threads, (rx, rz, lx, lz, nbtData, blueNBT) -> {
+            List<Path> poiFiles = filterRegionFiles(listRegionFiles(poiDir), renderMask, expandBlocks);
+            scanRegionFilesParallel(poiFiles, threads, (rx, rz, lx, lz, nbtData, blueNBT) -> {
                 try (InputStream in = nbtData) {
                     Object parsed = blueNBT.read(in, Object.class);
                     if (hasPlayerPoi(parsed)) {
@@ -565,8 +616,22 @@ public class ActivityMaskScanner {
         // 2. Scan region/*.mca in parallel (single pass captures populated + config + 4 preview thresholds)
         Path regionDir = dimDir.resolve("region");
         if (Files.isDirectory(regionDir)) {
-            List<Path> rfiles = listRegionFiles(regionDir);
-            regionFiles.set(rfiles.size());
+            List<Path> allRegionFiles = listRegionFiles(regionDir);
+            totalDirRegions.set(allRegionFiles.size());
+            List<Path> rfiles = filterRegionFiles(allRegionFiles, renderMask, expandBlocks);
+            if (renderMask == null) {
+                scannedRegions.set(allRegionFiles.size());
+            } else {
+                long maskRegions = 0;
+                for (Path p : allRegionFiles) {
+                    Matcher m = REGION_FILE_PATTERN.matcher(p.getFileName().toString());
+                    if (!m.matches()) continue;
+                    int rx = Integer.parseInt(m.group(1));
+                    int rz = Integer.parseInt(m.group(2));
+                    if (isRegionWithinExpandedMask(rx, rz, renderMask, 0)) maskRegions++;
+                }
+                scannedRegions.set(maskRegions);
+            }
             scanRegionFilesParallel(rfiles, threads, (rx, rz, lx, lz, nbtData, blueNBT) -> {
                 int cx = rx * 32 + lx;
                 int cz = rz * 32 + lz;
@@ -737,7 +802,8 @@ public class ActivityMaskScanner {
 
         long dtMs = (System.nanoTime() - t0) / 1_000_000L;
         return new ActivityScanReport(
-                (int) regionFiles.get(),
+                (int) scannedRegions.get(),
+                (int) totalDirRegions.get(),
                 popChunkCounter[0],
                 fullHiresTiles,
                 lowresTilesTotal,

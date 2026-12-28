@@ -82,7 +82,9 @@ public class BmMap {
 
     private final HiresModelManager hiresModelManager;
     private final LowresTileManager lowresTileManager;
-    @Getter private final ActivityMaskScanner activityMask;
+    @Getter(AccessLevel.NONE) private final int renderThreadCount;
+    @Getter(AccessLevel.NONE) private volatile @Nullable ActivityMaskScanner activityMask;
+    @Getter(AccessLevel.NONE) private volatile boolean activityMaskInitialized;
 
     private final ConcurrentHashMap<String, MarkerSet> markerSets;
 
@@ -93,6 +95,10 @@ public class BmMap {
     @Getter(AccessLevel.NONE) private @Nullable ScheduledFuture<?> scheduledSave;
 
     public BmMap(String id, String name, World world, MapStorage storage, ResourcePack resourcePack, MapSettings settings) throws IOException, InterruptedException {
+        this(id, name, world, storage, resourcePack, settings, Runtime.getRuntime().availableProcessors());
+    }
+
+    public BmMap(String id, String name, World world, MapStorage storage, ResourcePack resourcePack, MapSettings settings, int renderThreadCount) throws IOException, InterruptedException {
         this.id = Objects.requireNonNull(id);
         this.name = Objects.requireNonNull(name);
         this.world = Objects.requireNonNull(world);
@@ -122,9 +128,9 @@ public class BmMap {
                 storage.getHiresFormat()
         );
 
-        this.activityMask = settings.isActivityMaskEnabled()
-                ? ActivityMaskScanner.scan(world, settings.getActivityMinInhabitedTime(), settings.getActivityRadius())
-                : null;
+        this.renderThreadCount = Math.max(1, renderThreadCount);
+        this.activityMask = null;
+        this.activityMaskInitialized = false;
 
         this.lowresTileManager = new LowresTileManager(
                 storage,
@@ -143,6 +149,25 @@ public class BmMap {
 
         saveMapSettings();
         savePlayerState();
+    }
+
+    public @Nullable ActivityMaskScanner getActivityMask() {
+        if (!mapSettings.isActivityMaskEnabled()) return null;
+        ActivityMaskScanner cached = this.activityMask;
+        if (activityMaskInitialized) return cached;
+        synchronized (this) {
+            if (!activityMaskInitialized) {
+                this.activityMask = ActivityMaskScanner.scan(
+                        world,
+                        mapSettings.getRenderMask(),
+                        mapSettings.getActivityMinInhabitedTime(),
+                        mapSettings.getActivityRadius(),
+                        renderThreadCount
+                );
+                this.activityMaskInitialized = true;
+            }
+            return this.activityMask;
+        }
     }
 
     public void renderTile(Vector2i tile) {

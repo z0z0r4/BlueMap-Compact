@@ -1,5 +1,8 @@
 package de.bluecolored.bluemap.core.map;
 
+import com.flowpowered.math.vector.Vector3i;
+import de.bluecolored.bluemap.core.map.mask.BoxMask;
+import de.bluecolored.bluemap.core.map.mask.Mask;
 import de.bluecolored.bluemap.core.util.Grid;
 import org.junit.jupiter.api.Test;
 
@@ -71,6 +74,27 @@ public class ActivityMaskScannerTest {
         Grid chunkGrid = new Grid(16);
         assertTrue(scanner.isTileActive(0, 0, tileGrid, chunkGrid));
         assertFalse(scanner.isTileActive(10, 10, tileGrid, chunkGrid));
+    }
+
+    @Test
+    public void testRegionMaskPreFilterExpansion() {
+        // Box covering [-256..255] in X and Z (touches regions (-1,-1), (-1,0), (0,-1), (0,0))
+        Mask box = new BoxMask(
+                new Vector3i(-256, Integer.MIN_VALUE, -256),
+                new Vector3i(255, Integer.MAX_VALUE, 255)
+        );
+
+        assertTrue(ActivityMaskScanner.isRegionWithinExpandedMask(0, 0, null, 0));
+        assertTrue(ActivityMaskScanner.isRegionWithinExpandedMask(0, 0, box, 0));
+        assertTrue(ActivityMaskScanner.isRegionWithinExpandedMask(-1, -1, box, 0));
+        assertTrue(ActivityMaskScanner.isRegionWithinExpandedMask(-1, 0, box, 0));
+        assertTrue(ActivityMaskScanner.isRegionWithinExpandedMask(0, -1, box, 0));
+
+        // Region (1, 0) spans [512..1023]: excluded at expand=128 (512-128=384 > 255), included at expand=256 (512-256=256 > 255 still excluded), expand=257 (255 <= 255 included)
+        assertFalse(ActivityMaskScanner.isRegionWithinExpandedMask(1, 0, box, 128));
+        assertFalse(ActivityMaskScanner.isRegionWithinExpandedMask(1, 0, box, 256));
+        assertTrue(ActivityMaskScanner.isRegionWithinExpandedMask(1, 0, box, 257));
+        assertFalse(ActivityMaskScanner.isRegionWithinExpandedMask(-2, 0, box, 128));
     }
 
 }
