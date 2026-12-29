@@ -46,8 +46,8 @@ public class BlockNeighborhood extends ExtendedBlock {
 
     @Override
     public void set(int x, int y, int z) {
+        if (getX() == x && getY() == y && getZ() == z && thisIndex != -1) return;
         int i = index(x, y, z);
-        if (i == thisIndex()) return;
 
         if (neighborhood[i] == null) neighborhood[i] = copy();
         neighborhood[i].set(x, y, z);
@@ -65,7 +65,7 @@ public class BlockNeighborhood extends ExtendedBlock {
 
     private ExtendedBlock getBlock(int x, int y, int z) {
         int i = index(x, y, z);
-        if (i == thisIndex()) return this;
+        if (i == thisIndex() && getX() == x && getY() == y && getZ() == z) return this;
 
         if (neighborhood[i] == null) neighborhood[i] = copy();
         neighborhood[i].set(x, y, z);
@@ -81,6 +81,16 @@ public class BlockNeighborhood extends ExtendedBlock {
         return (x & DIAMETER_MASK) * DIAMETER_SQUARED +
                (y & DIAMETER_MASK) * DIAMETER +
                (z & DIAMETER_MASK);
+    }
+
+    @Override
+    public void releaseChunkRefs() {
+        super.releaseChunkRefs();
+        this.thisIndex = -1;
+        for (int i = 0; i < neighborhood.length; i++) {
+            ExtendedBlock eb = neighborhood[i];
+            if (eb != null) eb.releaseChunkRefs();
+        }
     }
 
 }

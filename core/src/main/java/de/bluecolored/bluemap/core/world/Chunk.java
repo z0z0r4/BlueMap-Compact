@@ -82,4 +82,20 @@ public interface Chunk {
 
     default void iterateBlockEntities(Consumer<BlockEntity> consumer) { }
 
+    default boolean isSectionEmpty(int sectionY) {
+        return false;
+    }
+
+    default int getBlockLightLevel(int x, int y, int z) {
+        return getLightData(x, y, z, new LightData(0, 0)).getBlockLight();
+    }
+
+    default boolean isZeroSkyLightInterior14(int x, int y, int z) {
+        return false;
+    }
+
+    default boolean isUniformNonSwampBiome5x3x5(int x, int y, int z) {
+        return false;
+    }
+
 }

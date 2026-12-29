@@ -30,8 +30,11 @@ import de.bluecolored.bluemap.core.map.TileMetaConsumer;
 import de.bluecolored.bluemap.core.map.hires.RenderPass;
 import de.bluecolored.bluemap.core.map.hires.RenderSettings;
 import de.bluecolored.bluemap.core.map.hires.TileModelView;
+import de.bluecolored.bluemap.core.map.mask.Mask;
 import de.bluecolored.bluemap.core.resources.pack.resourcepack.ResourcePack;
+import de.bluecolored.bluemap.core.util.Tristate;
 import de.bluecolored.bluemap.core.util.math.Color;
+import de.bluecolored.bluemap.core.world.BlockState;
 import de.bluecolored.bluemap.core.world.Chunk;
 import de.bluecolored.bluemap.core.world.World;
 import de.bluecolored.bluemap.core.world.block.Block;
@@ -42,6 +45,8 @@ public class BlockRenderPass implements RenderPass {
     private final ResourcePack resourcePack;
     private final RenderSettings renderSettings;
     private final BlockStateModelRenderer blockRenderer;
+    private World cachedWorld;
+    private BlockNeighborhood cachedBlock;
 
     public BlockRenderPass(ResourcePack resourcePack, TextureGallery textureGallery, RenderSettings renderSettings) {
         this.resourcePack = resourcePack;
@@ -54,23 +59,48 @@ public class BlockRenderPass implements RenderPass {
         int maxHeight, minY, maxY;
         double topBlockLight;
         Color columnColor = new Color(), blockColor = new Color();
-        BlockNeighborhood block = new BlockNeighborhood(new Block(world, 0, 0, 0), resourcePack, renderSettings, world.getDimensionType());
+        if (cachedBlock == null || cachedWorld != world) {
+            cachedWorld = world;
+            cachedBlock = new BlockNeighborhood(new Block(world, 0, 0, 0), resourcePack, renderSettings, world.getDimensionType());
+        }
+        BlockNeighborhood block = cachedBlock;
+        Mask effectiveMask = renderSettings.getRenderMask();
+        boolean topOnly = renderSettings.isRenderTopOnly();
+        boolean skyLightCaveMode = !renderSettings.isCaveDetectionUsesBlockLight();
+        int removeCavesBelowY = renderSettings.getRemoveCavesBelowY();
+        int caveOceanFloorOffset = renderSettings.getCaveDetectionOceanFloor();
+        int anchorX = modelAnchor.getX(), anchorY = modelAnchor.getY(), anchorZ = modelAnchor.getZ();
 
         int minX = modelMin.getX(), maxX = modelMax.getX();
         int minZ = modelMin.getZ(), maxZ = modelMax.getZ();
+        int modelMinY = modelMin.getY(), modelMaxY = modelMax.getY();
         int minChunkX = minX >> 4, maxChunkX = maxX >> 4;
         int minChunkZ = minZ >> 4, maxChunkZ = maxZ >> 4;
 
         int x, y, z;
+        try {
         for (int chunkX = minChunkX; chunkX <= maxChunkX; chunkX++) {
-            int cxMin = Math.max(minX, chunkX << 4);
-            int cxMax = Math.min(maxX, (chunkX << 4) + 15);
+            int cBlockMinX = chunkX << 4;
+            int cxMin = Math.max(minX, cBlockMinX);
+            int cxMax = Math.min(maxX, cBlockMinX + 15);
             for (int chunkZ = minChunkZ; chunkZ <= maxChunkZ; chunkZ++) {
-                int czMin = Math.max(minZ, chunkZ << 4);
-                int czMax = Math.min(maxZ, (chunkZ << 4) + 15);
+                int cBlockMinZ = chunkZ << 4;
+                Tristate chunkBounds = effectiveMask.test(
+                        cBlockMinX, Integer.MIN_VALUE, cBlockMinZ,
+                        cBlockMinX + 15, Integer.MAX_VALUE, cBlockMinZ + 15
+                );
+                if (chunkBounds == Tristate.FALSE) {
+                    continue;
+                }
+                boolean chunkAllInside = (chunkBounds == Tristate.TRUE);
+                int czMin = Math.max(minZ, cBlockMinZ);
+                int czMax = Math.min(maxZ, cBlockMinZ + 15);
                 Chunk chunk = world.getChunk(chunkX, chunkZ);
+                boolean hasOceanFloor = chunk.hasOceanFloorHeights();
 
                 for (x = cxMin; x <= cxMax; x++) {
+                    int lx = x & 15;
+                    boolean xInterior = lx >= 1 && lx <= 14;
                     for (z = czMin; z <= czMax; z++) {
 
                         maxHeight = Integer.MIN_VALUE;
@@ -78,23 +108,66 @@ public class BlockRenderPass implements RenderPass {
 
                         columnColor.set(0, 0, 0, 0, true);
 
-                        if (renderSettings.isInsideRenderBoundaries(x, z)) {
-                            minY = Math.max(modelMin.getY(), chunk.getMinY(x, z));
-                            maxY = Math.min(modelMax.getY(), chunk.getMaxY(x, z));
+                        boolean colInside;
+                        boolean colAllInside;
+                        if (chunkAllInside) {
+                            colInside = true;
+                            colAllInside = true;
+                        } else {
+                            Tristate colBounds = effectiveMask.test(x, Integer.MIN_VALUE, z, x, Integer.MAX_VALUE, z);
+                            colInside = colBounds.getOr(true);
+                            colAllInside = (colBounds == Tristate.TRUE);
+                        }
+
+                        if (colInside) {
+                            minY = Math.max(modelMinY, chunk.getMinY(x, z));
+                            maxY = Math.min(modelMaxY, chunk.getMaxY(x, z));
+
+                            int lz = z & 15;
+                            boolean canFastCullDarkInterior = chunkAllInside && skyLightCaveMode && xInterior && (lz >= 1 && lz <= 14);
+                            int caveMaxY = canFastCullDarkInterior
+                                    ? (hasOceanFloor ? Math.min(removeCavesBelowY, chunk.getOceanFloorY(x, z) + caveOceanFloorOffset) : removeCavesBelowY)
+                                    : Integer.MIN_VALUE;
 
                             for (y = maxY; y >= minY; y--) {
+                                if (chunk.isSectionEmpty(y >> 4)) {
+                                    y = (y & ~15);
+                                    continue;
+                                }
+                                if (!colAllInside && !effectiveMask.test(x, y, z)) continue;
+
+                                BlockState bs = chunk.getBlockState(x, y, z);
+                                if (bs.isAir()) {
+                                    if (columnColor.a < 1.0f) {
+                                        int bl = chunk.getBlockLightLevel(x, y, z);
+                                        if (bl > 0) topBlockLight = Math.max(topBlockLight, bl * (1 - columnColor.a));
+                                    }
+                                    continue;
+                                }
+
+                                if (y < caveMaxY && chunk.isZeroSkyLightInterior14(x, y, z)) {
+                                    if (columnColor.a < 1.0f) {
+                                        int bl = chunk.getBlockLightLevel(x, y, z);
+                                        if (bl > 0) topBlockLight = Math.max(topBlockLight, bl * (1 - columnColor.a));
+                                    }
+                                    continue;
+                                }
+
                                 block.set(x, y, z);
-                                if (!block.isInsideRenderBounds()) continue;
 
                                 model.initialize();
 
                                 blockRenderer.render(block, model, blockColor);
 
                                 //update topBlockLight
-                                topBlockLight = Math.max(topBlockLight, block.getBlockLightLevel() * (1 - columnColor.a));
+                                if (columnColor.a < 1.0f) {
+                                    topBlockLight = Math.max(topBlockLight, block.getBlockLightLevel() * (1 - columnColor.a));
+                                }
 
                                 // move block-model to correct position
-                                model.translate(x - modelAnchor.getX(), y - modelAnchor.getY(), z - modelAnchor.getZ());
+                                if (model.getSize() > 0) {
+                                    model.translate(x - anchorX, y - anchorY, z - anchorZ);
+                                }
 
                                 //update color and height (only if not 100% translucent)
                                 if (blockColor.a > 0) {
@@ -102,7 +175,7 @@ public class BlockRenderPass implements RenderPass {
                                     columnColor.underlay(blockColor.premultiplied());
                                 }
 
-                                if (renderSettings.isRenderTopOnly() && blockColor.a > 0.999 && block.getProperties().isCulling())
+                                if (topOnly && blockColor.a > 0.999 && block.getProperties().isCulling())
                                     break;
                             }
                         }
@@ -114,6 +187,9 @@ public class BlockRenderPass implements RenderPass {
                     }
                 }
             }
+        }
+        } finally {
+            block.releaseChunkRefs();
         }
     }
 }
