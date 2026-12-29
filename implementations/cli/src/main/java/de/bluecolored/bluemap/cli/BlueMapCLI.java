@@ -199,6 +199,7 @@ public class BlueMapCLI {
         };
         timer.schedule(updateInfoTask, TimeUnit.SECONDS.toMillis(10), TimeUnit.SECONDS.toMillis(10));
 
+        Timer saveTimer = new Timer("BlueMap-CLI-SaveTimer", true);
         TimerTask saveTask = new TimerTask() {
             @Override
             public void run() {
@@ -207,7 +208,7 @@ public class BlueMapCLI {
                 }
             }
         };
-        timer.scheduleAtFixedRate(saveTask, TimeUnit.MINUTES.toMillis(2), TimeUnit.MINUTES.toMillis(2));
+        saveTimer.scheduleAtFixedRate(saveTask, TimeUnit.MINUTES.toMillis(2), TimeUnit.MINUTES.toMillis(2));
 
         Runnable shutdown = () -> {
             Logger.global.logInfo("Stopping...");
@@ -215,6 +216,8 @@ public class BlueMapCLI {
 
             updateInfoTask.cancel();
             saveTask.cancel();
+            timer.cancel();
+            saveTimer.cancel();
 
             mapUpdateServices.forEach(MapUpdateService::close);
             mapUpdateServices.clear();
@@ -646,6 +649,7 @@ public class BlueMapCLI {
             Grid tileGrid = new Grid(mapConfig.getHiresTileSize(), 2);
             Mask renderMask = mapConfig.getRenderMask();
 
+            long[] lastEstLogNs = {System.nanoTime()};
             ActivityMaskScanner.ActivityScanReport rep = ActivityMaskScanner.scanForEstimate(
                     dimDir,
                     tileGrid,
@@ -656,7 +660,20 @@ public class BlueMapCLI {
                     mapConfig.getLodFactor(),
                     mapConfig.getActivityMinInhabitedTime(),
                     mapConfig.getActivityRadius(),
-                    threads
+                    threads,
+                    (done, total) -> {
+                        if (total <= 0) return;
+                        long now = System.nanoTime();
+                        synchronized (lastEstLogNs) {
+                            if (now - lastEstLogNs[0] >= TimeUnit.SECONDS.toNanos(5)) {
+                                lastEstLogNs[0] = now;
+                                Logger.global.logInfo(String.format(
+                                        "Scanning '%s' for estimate: %d / %d regions (%.1f%%)",
+                                        mapId, done, total, (100.0 * done) / total
+                                ));
+                            }
+                        }
+                    }
             );
 
             // Benchmark sample (optional, isolated temp dir deleted in finally!)

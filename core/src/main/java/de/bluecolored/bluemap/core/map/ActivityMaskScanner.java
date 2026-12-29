@@ -3,37 +3,52 @@ package de.bluecolored.bluemap.core.map;
 import com.flowpowered.math.vector.Vector2i;
 import de.bluecolored.bluemap.core.logger.Logger;
 import de.bluecolored.bluemap.core.map.mask.Mask;
+import de.bluecolored.bluemap.core.storage.ItemStorage;
+import de.bluecolored.bluemap.core.storage.compression.CompressedInputStream;
 import de.bluecolored.bluemap.core.storage.compression.Compression;
 import de.bluecolored.bluemap.core.util.Grid;
 import de.bluecolored.bluemap.core.util.Tristate;
 import de.bluecolored.bluemap.core.world.World;
 import de.bluecolored.bluemap.core.world.mca.MCAWorld;
-import de.bluecolored.bluenbt.BlueNBT;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.RandomAccessFile;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
+import java.util.zip.DataFormatException;
+import java.util.zip.Inflater;
 
 /**
  * Multi-threaded, compact-bitmap precomputed Euclidean-dilated chunk activity mask:
@@ -41,12 +56,16 @@ import java.util.stream.Stream;
  *   2. poi/*.mca records with type minecraft:nether_portal or minecraft:lodestone
  *   3. Chunk block_entities without LootTable matching high-precision player-built types
  *
- * Each 32x32 chunk region is stored as a single long[16] (128 bytes/region), so even
- * 24M-chunk worlds use only a few MiB of RAM.
+ * Uses whole-region sequential I/O, per-worker reusable zlib Inflater, zero-allocation streaming
+ * binary NBT field skipping, and incremental per-region seed caching in rstate/activity-seeds.dat.
  */
 public class ActivityMaskScanner {
 
     private static final Pattern REGION_FILE_PATTERN = Pattern.compile("^r\\.(-?\\d+)\\.(-?\\d+)\\.mca$");
+    private static final byte SEED_CACHE_MAGIC_0 = 'A';
+    private static final byte SEED_CACHE_MAGIC_1 = 'S';
+    private static final byte SEED_CACHE_VERSION = 1;
+    private static final long RACILY_CLEAN_WINDOW_MS = 2_000L;
 
     public static final long[] PREVIEW_THRESHOLDS = {1200L, 6000L, 36000L, 72000L};
     public static final String[] PREVIEW_LABELS = {"1m", "5m", "30m", "1h"};
@@ -71,6 +90,19 @@ public class ActivityMaskScanner {
             "minecraft:smoker",
             "minecraft:comparator"
     );
+
+    private static final byte[][] PLAYER_POI_UTF8 = PLAYER_POI_TYPES.stream()
+            .map(s -> s.getBytes(StandardCharsets.UTF_8))
+            .toArray(byte[][]::new);
+
+    private static final byte[][] PLAYER_BE_UTF8 = PLAYER_BLOCK_ENTITIES.stream()
+            .map(s -> s.getBytes(StandardCharsets.UTF_8))
+            .toArray(byte[][]::new);
+
+    @FunctionalInterface
+    public interface ProgressListener {
+        void onProgress(int completedRegions, int totalRegions);
+    }
 
     /**
      * Compact per-region bitmap: 32x32 = 1024 chunks stored in long[16] (128 B/region).
@@ -292,6 +324,41 @@ public class ActivityMaskScanner {
         }
     }
 
+    static final class CachedRegionSeeds {
+        final int rx, rz;
+        final long regMtimeMs, regSize;
+        final long poiMtimeMs, poiSize;
+        final int inhabHits, poiHits, beHits;
+        final long[] seedBits; // length 16
+
+        CachedRegionSeeds(
+                int rx, int rz,
+                long regMtimeMs, long regSize,
+                long poiMtimeMs, long poiSize,
+                int inhabHits, int poiHits, int beHits,
+                long[] seedBits
+        ) {
+            this.rx = rx;
+            this.rz = rz;
+            this.regMtimeMs = regMtimeMs;
+            this.regSize = regSize;
+            this.poiMtimeMs = poiMtimeMs;
+            this.poiSize = poiSize;
+            this.inhabHits = inhabHits;
+            this.poiHits = poiHits;
+            this.beHits = beHits;
+            this.seedBits = seedBits;
+        }
+
+        boolean matches(long rMtime, long rSize, long pMtime, long pSize, long nowMs) {
+            if (this.regMtimeMs != rMtime || this.regSize != rSize) return false;
+            if (this.poiMtimeMs != pMtime || this.poiSize != pSize) return false;
+            if (rMtime > 0 && nowMs - rMtime < RACILY_CLEAN_WINDOW_MS) return false;
+            if (pMtime > 0 && nowMs - pMtime < RACILY_CLEAN_WINDOW_MS) return false;
+            return true;
+        }
+    }
+
     private final RegionBitmap seedBitmap;
     private final RegionBitmap activeBitmap;
     private final int seedCount;
@@ -400,7 +467,6 @@ public class ActivityMaskScanner {
         }
         int rChunks = (radiusBlocks + 15) / 16;
         long rSq = (long) radiusBlocks * (long) radiusBlocks;
-        // Precompute disk offsets once
         List<int[]> offsets = new ArrayList<>();
         for (int dx = -rChunks; dx <= rChunks; dx++) {
             long bx = (long) dx * 16L;
@@ -432,108 +498,219 @@ public class ActivityMaskScanner {
         ) != Tristate.FALSE;
     }
 
-    private static List<Path> filterRegionFiles(List<Path> files, @Nullable Mask renderMask, int expandBlocks) {
-        if (renderMask == null || files.isEmpty()) return files;
-        List<Path> filtered = new ArrayList<>(files.size());
-        for (Path p : files) {
-            Matcher m = REGION_FILE_PATTERN.matcher(p.getFileName().toString());
-            if (!m.matches()) continue;
-            int rx = Integer.parseInt(m.group(1));
-            int rz = Integer.parseInt(m.group(2));
-            if (isRegionWithinExpandedMask(rx, rz, renderMask, expandBlocks)) {
-                filtered.add(p);
-            }
-        }
-        return filtered;
-    }
-
     public static ActivityMaskScanner scan(World world, long minInhabitedTime, int radiusBlocks) {
         int threads = Math.max(1, Runtime.getRuntime().availableProcessors() / 2);
-        return scan(world, null, minInhabitedTime, radiusBlocks, threads);
+        return scan(world, null, minInhabitedTime, radiusBlocks, threads, null, null);
     }
 
     public static ActivityMaskScanner scan(World world, long minInhabitedTime, int radiusBlocks, int threadCount) {
-        return scan(world, null, minInhabitedTime, radiusBlocks, threadCount);
+        return scan(world, null, minInhabitedTime, radiusBlocks, threadCount, null, null);
     }
 
     public static ActivityMaskScanner scan(World world, @Nullable Mask renderMask, long minInhabitedTime, int radiusBlocks, int threadCount) {
+        return scan(world, renderMask, minInhabitedTime, radiusBlocks, threadCount, null, null);
+    }
+
+    public static ActivityMaskScanner scan(
+            World world,
+            @Nullable Mask renderMask,
+            long minInhabitedTime,
+            int radiusBlocks,
+            int threadCount,
+            @Nullable ItemStorage seedCacheStorage,
+            @Nullable ProgressListener progressListener
+    ) {
         if (!(world instanceof MCAWorld mcaWorld)) {
             Logger.global.logWarning("Activity mask is only supported for MCA worlds; skipping.");
             return new ActivityMaskScanner(new RegionBitmap(), new RegionBitmap(), radiusBlocks);
         }
 
         long t0 = System.nanoTime();
+        long nowMs = System.currentTimeMillis();
         Path dimDir = mcaWorld.getDimensionFolder();
         int threads = Math.max(1, threadCount);
         int expandBlocks = Math.max(0, radiusBlocks);
+
+        Map<Long, Path> poiByKey = indexRegionFiles(dimDir.resolve("poi"));
+        Map<Long, Path> regByKey = indexRegionFiles(dimDir.resolve("region"));
+        int totalDirRegions = regByKey.size();
+
+        TreeSet<Long> candidateKeys = new TreeSet<>((a, b) -> {
+            int ax = chunkX(a), bx = chunkX(b);
+            if (ax != bx) return Integer.compare(ax, bx);
+            return Integer.compare(chunkZ(a), chunkZ(b));
+        });
+        int scannedRegions = 0;
+        for (Long rk : regByKey.keySet()) {
+            if (isRegionWithinExpandedMask(chunkX(rk), chunkZ(rk), renderMask, expandBlocks)) {
+                candidateKeys.add(rk);
+                scannedRegions++;
+            }
+        }
+        for (Long rk : poiByKey.keySet()) {
+            if (isRegionWithinExpandedMask(chunkX(rk), chunkZ(rk), renderMask, expandBlocks)) {
+                candidateKeys.add(rk);
+            }
+        }
+
+        long[] targetKeys = new long[candidateKeys.size()];
+        int ki = 0;
+        for (Long rk : candidateKeys) targetKeys[ki++] = rk;
+        int totalTargets = targetKeys.length;
+
+        if (progressListener != null) {
+            progressListener.onProgress(0, totalTargets);
+        }
+
+        Map<Long, CachedRegionSeeds> prevCache = readSeedCache(seedCacheStorage, minInhabitedTime);
+        ConcurrentHashMap<Long, CachedRegionSeeds> nextCache = new ConcurrentHashMap<>(Math.max(16, totalTargets));
 
         RegionBitmap seeds = new RegionBitmap();
         AtomicLong inhabCount = new AtomicLong();
         AtomicLong poiCount = new AtomicLong();
         AtomicLong beCount = new AtomicLong();
-        int scannedRegions = 0;
-        int totalDirRegions = 0;
+        AtomicInteger cacheHits = new AtomicInteger();
+        AtomicInteger cacheMisses = new AtomicInteger();
+        AtomicInteger completed = new AtomicInteger();
+        AtomicBoolean loggedStart = new AtomicBoolean(false);
 
-        Path poiDir = dimDir.resolve("poi");
-        if (Files.isDirectory(poiDir)) {
-            List<Path> poiFiles = filterRegionFiles(listRegionFiles(poiDir), renderMask, expandBlocks);
-            scanRegionFilesParallel(poiFiles, threads, (rx, rz, lx, lz, nbtData, blueNBT) -> {
-                try (InputStream in = nbtData) {
-                    Object parsed = blueNBT.read(in, Object.class);
-                    if (hasPlayerPoi(parsed)) {
-                        seeds.set(rx * 32 + lx, rz * 32 + lz);
-                        poiCount.incrementAndGet();
+        if (totalTargets > 0) {
+            int poolSize = Math.min(threads, totalTargets);
+            AtomicInteger cursor = new AtomicInteger(0);
+            Runnable worker = () -> {
+                try (FastNbtScanner scanner = new FastNbtScanner()) {
+                    long[] localBits = new long[16];
+                    while (!Thread.currentThread().isInterrupted()) {
+                        int idx = cursor.getAndIncrement();
+                        if (idx >= totalTargets) break;
+                        long rk = targetKeys[idx];
+                        int rx = chunkX(rk);
+                        int rz = chunkZ(rk);
+                        Path regFile = regByKey.get(rk);
+                        Path poiFile = poiByKey.get(rk);
+
+                        long regMtime = -1L, regSize = -1L;
+                        if (regFile != null) {
+                            try {
+                                BasicFileAttributes attrs = Files.readAttributes(regFile, BasicFileAttributes.class);
+                                regMtime = attrs.lastModifiedTime().toMillis();
+                                regSize = attrs.size();
+                            } catch (IOException ignore) {
+                                regFile = null;
+                            }
+                        }
+
+                        long poiMtime = -1L, poiSize = -1L;
+                        if (poiFile != null) {
+                            try {
+                                BasicFileAttributes attrs = Files.readAttributes(poiFile, BasicFileAttributes.class);
+                                poiMtime = attrs.lastModifiedTime().toMillis();
+                                poiSize = attrs.size();
+                            } catch (IOException ignore) {
+                                poiFile = null;
+                            }
+                        }
+
+                        CachedRegionSeeds hit = prevCache.get(rk);
+                        if (hit != null && hit.matches(regMtime, regSize, poiMtime, poiSize, nowMs)) {
+                            seeds.orRegion(rx, rz, hit.seedBits);
+                            if (hit.inhabHits > 0) inhabCount.addAndGet(hit.inhabHits);
+                            if (hit.poiHits > 0) poiCount.addAndGet(hit.poiHits);
+                            if (hit.beHits > 0) beCount.addAndGet(hit.beHits);
+                            nextCache.put(rk, hit);
+                            cacheHits.incrementAndGet();
+                        } else {
+                            if (totalTargets >= 64 && loggedStart.compareAndSet(false, true)) {
+                                Logger.global.logInfo(String.format(
+                                        "ActivityMaskScanner: scanning active/modified regions (target=%d, cached_candidates=%d, threads=%d)...",
+                                        totalTargets, prevCache.size(), poolSize
+                                ));
+                            }
+                            Arrays.fill(localBits, 0L);
+                            int[] counts = new int[3]; // [0]=inhab, [1]=poi, [2]=be
+                            boolean ioOk = true;
+
+                            if (poiFile != null) {
+                                if (!scanner.scanPoiRegionFile(poiFile, (lx, lz) -> {
+                                    RegionBitmap.setLocal(localBits, lx, lz);
+                                    counts[1]++;
+                                })) {
+                                    ioOk = false;
+                                }
+                            }
+                            if (regFile != null) {
+                                if (!scanner.scanWorldRegionFile(regFile, (lx, lz, res) -> {
+                                    if (!res.valid) return;
+                                    boolean hInhab = res.hasInhabited && res.inhabitedTime >= minInhabitedTime;
+                                    boolean hBe = res.hasPlayerBe;
+                                    if (hInhab) counts[0]++;
+                                    if (hBe) counts[2]++;
+                                    if (hInhab || hBe) {
+                                        RegionBitmap.setLocal(localBits, lx, lz);
+                                    }
+                                })) {
+                                    ioOk = false;
+                                }
+                            }
+
+                            seeds.orRegion(rx, rz, localBits);
+                            if (counts[0] > 0) inhabCount.addAndGet(counts[0]);
+                            if (counts[1] > 0) poiCount.addAndGet(counts[1]);
+                            if (counts[2] > 0) beCount.addAndGet(counts[2]);
+                            cacheMisses.incrementAndGet();
+
+                            if (ioOk) {
+                                nextCache.put(rk, new CachedRegionSeeds(
+                                        rx, rz, regMtime, regSize, poiMtime, poiSize,
+                                        counts[0], counts[1], counts[2], localBits.clone()
+                                ));
+                            }
+                        }
+
+                        int done = completed.incrementAndGet();
+                        if (progressListener != null) {
+                            progressListener.onProgress(done, totalTargets);
+                        }
                     }
-                } catch (Exception ex) {
-                    Logger.global.logDebug("ActivityMaskScanner skipped unreadable POI chunk: " + ex);
                 }
-            });
+            };
+
+            runPoolWorkers(poolSize, worker);
         }
 
-        Path regionDir = dimDir.resolve("region");
-        if (Files.isDirectory(regionDir)) {
-            List<Path> allRegionFiles = listRegionFiles(regionDir);
-            totalDirRegions = allRegionFiles.size();
-            List<Path> rfiles = filterRegionFiles(allRegionFiles, renderMask, expandBlocks);
-            scannedRegions = rfiles.size();
-            scanRegionFilesParallel(rfiles, threads, (rx, rz, lx, lz, nbtData, blueNBT) -> {
-                try (InputStream in = nbtData) {
-                    Object parsed = blueNBT.read(in, Object.class);
-                    if (!(parsed instanceof Map<?, ?> map)) return;
-                    boolean hitInhab = false;
-                    boolean hitBe = false;
-
-                    Object itObj = map.get("InhabitedTime");
-                    if (itObj instanceof Number n && n.longValue() >= minInhabitedTime) {
-                        hitInhab = true;
-                        inhabCount.incrementAndGet();
-                    }
-                    Object beObj = map.get("block_entities");
-                    if (beObj instanceof List<?> beList && hasPlayerBlockEntity(beList)) {
-                        hitBe = true;
-                        beCount.incrementAndGet();
-                    }
-                    if (hitInhab || hitBe) {
-                        seeds.set(rx * 32 + lx, rz * 32 + lz);
-                    }
-                } catch (Exception ex) {
-                    Logger.global.logDebug("ActivityMaskScanner skipped unreadable region chunk: " + ex);
+        // Preserve still-existing regions outside the current renderMask so expanding renderMask reuses them
+        if (seedCacheStorage != null) {
+            for (Map.Entry<Long, CachedRegionSeeds> e : prevCache.entrySet()) {
+                Long rk = e.getKey();
+                if (!nextCache.containsKey(rk) && (regByKey.containsKey(rk) || poiByKey.containsKey(rk))) {
+                    nextCache.put(rk, e.getValue());
                 }
-            });
+            }
+            if (cacheMisses.get() > 0 || prevCache.size() != nextCache.size()) {
+                writeSeedCache(seedCacheStorage, minInhabitedTime, nextCache.values());
+            }
         }
 
         RegionBitmap active = dilateEuclidean(seeds, radiusBlocks);
         long dtMs = (System.nanoTime() - t0) / 1_000_000L;
-        Logger.global.logInfo(String.format(
-                "ActivityMaskScanner: %d seed chunks (inhabited=%d, poi=%d, player_be=%d) -> %d active chunks (R=%d), scanned %d / %d regions in %d ms (%d threads)",
-                seeds.count(), inhabCount.get(), poiCount.get(), beCount.get(), active.count(), radiusBlocks, scannedRegions, totalDirRegions, dtMs, threads
-        ));
+        if (cacheHits.get() > 0) {
+            Logger.global.logInfo(String.format(
+                    "ActivityMaskScanner: %d seed chunks (inhabited=%d, poi=%d, player_be=%d) -> %d active chunks (R=%d), scanned %d new + %d cached / %d regions in %d ms (%d threads)",
+                    seeds.count(), inhabCount.get(), poiCount.get(), beCount.get(), active.count(), radiusBlocks,
+                    cacheMisses.get(), cacheHits.get(), totalDirRegions, dtMs, threads
+            ));
+        } else {
+            Logger.global.logInfo(String.format(
+                    "ActivityMaskScanner: %d seed chunks (inhabited=%d, poi=%d, player_be=%d) -> %d active chunks (R=%d), scanned %d / %d regions in %d ms (%d threads)",
+                    seeds.count(), inhabCount.get(), poiCount.get(), beCount.get(), active.count(), radiusBlocks,
+                    scannedRegions, totalDirRegions, dtMs, threads
+            ));
+        }
         return new ActivityMaskScanner(seeds, active, radiusBlocks);
     }
 
     /**
      * Single-pass multi-threshold scan used by `--estimate` and `--benchmark-sample`.
-     * Uses compact long[16] per-region bitmaps and parallel region scanning.
      */
     public static ActivityScanReport scanForEstimate(
             World world,
@@ -560,7 +737,7 @@ public class ActivityMaskScanner {
         }
 
         Path dimDir = mcaWorld.getDimensionFolder();
-        return scanForEstimate(dimDir, tileGrid, chunkGrid, renderMask, lowresTileSize, lodCount, lodFactor, minInhabitedTime, radiusBlocks, threadCount);
+        return scanForEstimate(dimDir, tileGrid, chunkGrid, renderMask, lowresTileSize, lodCount, lodFactor, minInhabitedTime, radiusBlocks, threadCount, null);
     }
 
     public static ActivityScanReport scanForEstimate(
@@ -575,6 +752,22 @@ public class ActivityMaskScanner {
             int radiusBlocks,
             int threadCount
     ) {
+        return scanForEstimate(dimDir, tileGrid, chunkGrid, renderMask, lowresTileSize, lodCount, lodFactor, minInhabitedTime, radiusBlocks, threadCount, null);
+    }
+
+    public static ActivityScanReport scanForEstimate(
+            Path dimDir,
+            Grid tileGrid,
+            Grid chunkGrid,
+            @Nullable Mask renderMask,
+            int lowresTileSize,
+            int lodCount,
+            int lodFactor,
+            long minInhabitedTime,
+            int radiusBlocks,
+            int threadCount,
+            @Nullable ProgressListener progressListener
+    ) {
         int threads = Math.max(1, threadCount);
         long t0 = System.nanoTime();
 
@@ -585,8 +778,6 @@ public class ActivityMaskScanner {
         RegionBitmap[] inhabPrev = new RegionBitmap[PREVIEW_THRESHOLDS.length];
         for (int i = 0; i < inhabPrev.length; i++) inhabPrev[i] = new RegionBitmap();
 
-        AtomicLong totalDirRegions = new AtomicLong();
-        AtomicLong scannedRegions = new AtomicLong();
         AtomicLong inhabCount = new AtomicLong();
         AtomicLong poiCount = new AtomicLong();
         AtomicLong beCount = new AtomicLong();
@@ -596,74 +787,118 @@ public class ActivityMaskScanner {
             if (r > expandBlocks) expandBlocks = r;
         }
 
-        // 1. Scan poi/*.mca in parallel (pre-filtered by expanded renderMask)
-        Path poiDir = dimDir.resolve("poi");
-        if (Files.isDirectory(poiDir)) {
-            List<Path> poiFiles = filterRegionFiles(listRegionFiles(poiDir), renderMask, expandBlocks);
-            scanRegionFilesParallel(poiFiles, threads, (rx, rz, lx, lz, nbtData, blueNBT) -> {
-                try (InputStream in = nbtData) {
-                    Object parsed = blueNBT.read(in, Object.class);
-                    if (hasPlayerPoi(parsed)) {
-                        poiSeeds.set(rx * 32 + lx, rz * 32 + lz);
-                        poiCount.incrementAndGet();
-                    }
-                } catch (Exception ex) {
-                    Logger.global.logDebug("Estimate POI skip: " + ex);
-                }
-            });
+        Map<Long, Path> poiByKey = indexRegionFiles(dimDir.resolve("poi"));
+        Map<Long, Path> regByKey = indexRegionFiles(dimDir.resolve("region"));
+        int totalDirRegions = regByKey.size();
+        int strictMaskRegions = 0;
+
+        TreeSet<Long> candidateKeys = new TreeSet<>((a, b) -> {
+            int ax = chunkX(a), bx = chunkX(b);
+            if (ax != bx) return Integer.compare(ax, bx);
+            return Integer.compare(chunkZ(a), chunkZ(b));
+        });
+        for (Long rk : regByKey.keySet()) {
+            int rx = chunkX(rk), rz = chunkZ(rk);
+            if (renderMask == null || isRegionWithinExpandedMask(rx, rz, renderMask, 0)) {
+                strictMaskRegions++;
+            }
+            if (isRegionWithinExpandedMask(rx, rz, renderMask, expandBlocks)) {
+                candidateKeys.add(rk);
+            }
+        }
+        for (Long rk : poiByKey.keySet()) {
+            if (isRegionWithinExpandedMask(chunkX(rk), chunkZ(rk), renderMask, expandBlocks)) {
+                candidateKeys.add(rk);
+            }
         }
 
-        // 2. Scan region/*.mca in parallel (single pass captures populated + config + 4 preview thresholds)
-        Path regionDir = dimDir.resolve("region");
-        if (Files.isDirectory(regionDir)) {
-            List<Path> allRegionFiles = listRegionFiles(regionDir);
-            totalDirRegions.set(allRegionFiles.size());
-            List<Path> rfiles = filterRegionFiles(allRegionFiles, renderMask, expandBlocks);
-            if (renderMask == null) {
-                scannedRegions.set(allRegionFiles.size());
-            } else {
-                long maskRegions = 0;
-                for (Path p : allRegionFiles) {
-                    Matcher m = REGION_FILE_PATTERN.matcher(p.getFileName().toString());
-                    if (!m.matches()) continue;
-                    int rx = Integer.parseInt(m.group(1));
-                    int rz = Integer.parseInt(m.group(2));
-                    if (isRegionWithinExpandedMask(rx, rz, renderMask, 0)) maskRegions++;
-                }
-                scannedRegions.set(maskRegions);
-            }
-            scanRegionFilesParallel(rfiles, threads, (rx, rz, lx, lz, nbtData, blueNBT) -> {
-                int cx = rx * 32 + lx;
-                int cz = rz * 32 + lz;
-                try (InputStream in = nbtData) {
-                    Object parsed = blueNBT.read(in, Object.class);
-                    if (!(parsed instanceof Map<?, ?> map)) return;
+        long[] targetKeys = new long[candidateKeys.size()];
+        int ki = 0;
+        for (Long rk : candidateKeys) targetKeys[ki++] = rk;
+        int totalTargets = targetKeys.length;
+        if (progressListener != null) {
+            progressListener.onProgress(0, totalTargets);
+        }
 
-                    populated.set(cx, cz);
+        if (totalTargets > 0) {
+            int poolSize = Math.min(threads, totalTargets);
+            AtomicInteger cursor = new AtomicInteger(0);
+            AtomicInteger completed = new AtomicInteger(0);
+            Runnable worker = () -> {
+                try (FastNbtScanner scanner = new FastNbtScanner()) {
+                    long[] localPop = new long[16];
+                    long[] localPoi = new long[16];
+                    long[] localBe = new long[16];
+                    long[] localInhabCfg = new long[16];
+                    long[][] localInhabPrev = new long[PREVIEW_THRESHOLDS.length][16];
 
-                    Object itObj = map.get("InhabitedTime");
-                    if (itObj instanceof Number n) {
-                        long it = n.longValue();
-                        if (it >= minInhabitedTime) {
-                            inhabConfig.set(cx, cz);
-                            inhabCount.incrementAndGet();
+                    while (!Thread.currentThread().isInterrupted()) {
+                        int idx = cursor.getAndIncrement();
+                        if (idx >= totalTargets) break;
+                        long rk = targetKeys[idx];
+                        int rx = chunkX(rk);
+                        int rz = chunkZ(rk);
+
+                        Path poiFile = poiByKey.get(rk);
+                        if (poiFile != null) {
+                            Arrays.fill(localPoi, 0L);
+                            int[] pHits = {0};
+                            scanner.scanPoiRegionFile(poiFile, (lx, lz) -> {
+                                RegionBitmap.setLocal(localPoi, lx, lz);
+                                pHits[0]++;
+                            });
+                            poiSeeds.orRegion(rx, rz, localPoi);
+                            if (pHits[0] > 0) poiCount.addAndGet(pHits[0]);
                         }
-                        for (int i = 0; i < PREVIEW_THRESHOLDS.length; i++) {
-                            if (it >= PREVIEW_THRESHOLDS[i]) {
-                                inhabPrev[i].set(cx, cz);
+
+                        Path regFile = regByKey.get(rk);
+                        if (regFile != null) {
+                            Arrays.fill(localPop, 0L);
+                            Arrays.fill(localBe, 0L);
+                            Arrays.fill(localInhabCfg, 0L);
+                            for (long[] arr : localInhabPrev) Arrays.fill(arr, 0L);
+                            int[] counts = new int[2]; // [0]=inhab, [1]=be
+
+                            scanner.scanWorldRegionFile(regFile, (lx, lz, res) -> {
+                                if (!res.valid) return;
+                                RegionBitmap.setLocal(localPop, lx, lz);
+                                if (res.hasInhabited) {
+                                    long it = res.inhabitedTime;
+                                    if (it >= minInhabitedTime) {
+                                        RegionBitmap.setLocal(localInhabCfg, lx, lz);
+                                        counts[0]++;
+                                    }
+                                    for (int ti = 0; ti < PREVIEW_THRESHOLDS.length; ti++) {
+                                        if (it >= PREVIEW_THRESHOLDS[ti]) {
+                                            RegionBitmap.setLocal(localInhabPrev[ti], lx, lz);
+                                        }
+                                    }
+                                }
+                                if (res.hasPlayerBe) {
+                                    RegionBitmap.setLocal(localBe, lx, lz);
+                                    counts[1]++;
+                                }
+                            });
+
+                            populated.orRegion(rx, rz, localPop);
+                            inhabConfig.orRegion(rx, rz, localInhabCfg);
+                            beSeeds.orRegion(rx, rz, localBe);
+                            for (int ti = 0; ti < PREVIEW_THRESHOLDS.length; ti++) {
+                                inhabPrev[ti].orRegion(rx, rz, localInhabPrev[ti]);
                             }
+                            if (counts[0] > 0) inhabCount.addAndGet(counts[0]);
+                            if (counts[1] > 0) beCount.addAndGet(counts[1]);
+                        }
+
+                        int done = completed.incrementAndGet();
+                        if (progressListener != null) {
+                            progressListener.onProgress(done, totalTargets);
                         }
                     }
-
-                    Object beObj = map.get("block_entities");
-                    if (beObj instanceof List<?> beList && hasPlayerBlockEntity(beList)) {
-                        beSeeds.set(cx, cz);
-                        beCount.incrementAndGet();
-                    }
-                } catch (Exception ex) {
-                    Logger.global.logDebug("Estimate region skip: " + ex);
                 }
-            });
+            };
+
+            runPoolWorkers(poolSize, worker);
         }
 
         // Convert populated chunks -> full hires tile bitmap (respecting renderMask) and lowres tile counts
@@ -677,7 +912,7 @@ public class ActivityMaskScanner {
             if (renderMask != null) {
                 int bMinX = cx * 16;
                 int bMinZ = cz * 16;
-                if (renderMask.test(bMinX, Integer.MIN_VALUE, bMinZ, bMinX + 15, Integer.MAX_VALUE, bMinZ + 15) == de.bluecolored.bluemap.core.util.Tristate.FALSE) {
+                if (renderMask.test(bMinX, Integer.MIN_VALUE, bMinZ, bMinX + 15, Integer.MAX_VALUE, bMinZ + 15) == Tristate.FALSE) {
                     return;
                 }
             }
@@ -734,7 +969,7 @@ public class ActivityMaskScanner {
                 if (renderMask != null) {
                     int bMinX = cx * 16;
                     int bMinZ = cz * 16;
-                    if (renderMask.test(bMinX, Integer.MIN_VALUE, bMinZ, bMinX + 15, Integer.MAX_VALUE, bMinZ + 15) == de.bluecolored.bluemap.core.util.Tristate.FALSE) {
+                    if (renderMask.test(bMinX, Integer.MIN_VALUE, bMinZ, bMinX + 15, Integer.MAX_VALUE, bMinZ + 15) == Tristate.FALSE) {
                         return;
                     }
                 }
@@ -802,8 +1037,8 @@ public class ActivityMaskScanner {
 
         long dtMs = (System.nanoTime() - t0) / 1_000_000L;
         return new ActivityScanReport(
-                (int) scannedRegions.get(),
-                (int) totalDirRegions.get(),
+                strictMaskRegions,
+                totalDirRegions,
                 popChunkCounter[0],
                 fullHiresTiles,
                 lowresTilesTotal,
@@ -879,44 +1114,38 @@ public class ActivityMaskScanner {
         return false;
     }
 
-    @FunctionalInterface
-    private interface ChunkConsumer {
-        void accept(int rx, int rz, int lx, int lz, InputStream nbtStream, BlueNBT blueNBT) throws IOException;
-    }
-
-    private static List<Path> listRegionFiles(Path dir) {
-        List<Path> out = new ArrayList<>();
+    private static Map<Long, Path> indexRegionFiles(Path dir) {
+        if (!Files.isDirectory(dir)) return Map.of();
+        Map<Long, Path> out = new HashMap<>();
         try (Stream<Path> files = Files.list(dir)) {
             files.forEach(p -> {
-                if (REGION_FILE_PATTERN.matcher(p.getFileName().toString()).matches()) {
-                    out.add(p);
+                Matcher m = REGION_FILE_PATTERN.matcher(p.getFileName().toString());
+                if (m.matches()) {
+                    int rx = Integer.parseInt(m.group(1));
+                    int rz = Integer.parseInt(m.group(2));
+                    out.put(chunkKey(rx, rz), p);
                 }
             });
         } catch (IOException ex) {
             Logger.global.logWarning("ActivityMaskScanner: failed listing " + dir + ": " + ex.getMessage());
         }
-        out.sort(Comparator.comparing(Path::toString));
         return out;
     }
 
-    private static void scanRegionDirParallel(Path dir, int threads, ChunkConsumer consumer) {
-        scanRegionFilesParallel(listRegionFiles(dir), threads, consumer);
-    }
-
-    private static void scanRegionFilesParallel(List<Path> files, int threads, ChunkConsumer consumer) {
-        if (files.isEmpty()) return;
-        if (threads <= 1 || files.size() == 1) {
-            BlueNBT nbt = new BlueNBT();
-            for (Path p : files) scanSingleRegionFile(p, nbt, consumer);
+    private static void runPoolWorkers(int poolSize, Runnable worker) {
+        if (poolSize <= 1) {
+            worker.run();
             return;
         }
-        int poolSize = Math.min(threads, files.size());
-        ExecutorService pool = Executors.newFixedThreadPool(poolSize);
-        ThreadLocal<BlueNBT> nbtLocal = ThreadLocal.withInitial(BlueNBT::new);
+        ExecutorService pool = Executors.newFixedThreadPool(poolSize, r -> {
+            Thread t = new Thread(r, "BlueMap-ActivityScan-Worker");
+            t.setDaemon(true);
+            return t;
+        });
         try {
-            List<Future<?>> futures = new ArrayList<>(files.size());
-            for (Path p : files) {
-                futures.add(pool.submit(() -> scanSingleRegionFile(p, nbtLocal.get(), consumer)));
+            List<Future<?>> futures = new ArrayList<>(poolSize);
+            for (int i = 0; i < poolSize; i++) {
+                futures.add(pool.submit(worker));
             }
             for (Future<?> f : futures) {
                 try {
@@ -925,7 +1154,7 @@ public class ActivityMaskScanner {
                     Thread.currentThread().interrupt();
                     break;
                 } catch (ExecutionException ex) {
-                    Logger.global.logDebug("ActivityMaskScanner region task error: " + ex.getCause());
+                    Logger.global.logWarning("ActivityMaskScanner worker error: " + ex.getCause());
                 }
             }
         } finally {
@@ -933,45 +1162,698 @@ public class ActivityMaskScanner {
         }
     }
 
-    private static void scanSingleRegionFile(Path path, BlueNBT blueNBT, ChunkConsumer consumer) {
-        Matcher m = REGION_FILE_PATTERN.matcher(path.getFileName().toString());
-        if (!m.matches()) return;
-        int rx = Integer.parseInt(m.group(1));
-        int rz = Integer.parseInt(m.group(2));
-        try (RandomAccessFile raf = new RandomAccessFile(path.toFile(), "r")) {
-            if (raf.length() < 8192) return;
-            byte[] header = new byte[4096];
-            raf.readFully(header);
-            for (int i = 0; i < 1024; i++) {
-                int o = i * 4;
-                int sectorOffset = ((header[o] & 0xFF) << 16) | ((header[o + 1] & 0xFF) << 8) | (header[o + 2] & 0xFF);
-                int sectorCount = header[o + 3] & 0xFF;
-                if (sectorOffset == 0 || sectorCount == 0) continue;
-                long byteOffset = (long) sectorOffset * 4096L;
-                if (byteOffset + 5 > raf.length()) continue;
-                raf.seek(byteOffset);
-                int len = raf.readInt();
-                int compType = raf.readUnsignedByte();
-                if (len <= 1 || byteOffset + 4 + len > raf.length()) continue;
-                byte[] compressed = new byte[len - 1];
-                raf.readFully(compressed);
-                Compression comp = switch (compType) {
-                    case 1 -> Compression.GZIP;
-                    case 2 -> Compression.DEFLATE;
-                    case 3 -> Compression.NONE;
-                    case 4 -> Compression.LZ4;
-                    default -> null;
-                };
-                if (comp == null) continue;
-                int lx = i & 31;
-                int lz = i >> 5;
-                try (InputStream decompressed = comp.decompress(new ByteArrayInputStream(compressed))) {
-                    consumer.accept(rx, rz, lx, lz, decompressed, blueNBT);
+    static Map<Long, CachedRegionSeeds> readSeedCache(@Nullable ItemStorage storage, long expectedMinInhabitedTime) {
+        if (storage == null) return Map.of();
+        try {
+            if (!storage.exists()) return Map.of();
+            try (CompressedInputStream compressed = storage.read()) {
+                if (compressed == null) return Map.of();
+                try (DataInputStream in = new DataInputStream(compressed.decompress())) {
+                    if (in.readByte() != SEED_CACHE_MAGIC_0
+                            || in.readByte() != SEED_CACHE_MAGIC_1
+                            || in.readByte() != SEED_CACHE_VERSION) {
+                        return Map.of();
+                    }
+                    long cachedThreshold = in.readLong();
+                    if (cachedThreshold != expectedMinInhabitedTime) {
+                        return Map.of();
+                    }
+                    int count = in.readInt();
+                    if (count < 0 || count > 10_000_000) return Map.of();
+                    Map<Long, CachedRegionSeeds> map = HashMap.newHashMap(count);
+                    for (int i = 0; i < count; i++) {
+                        int rx = in.readInt();
+                        int rz = in.readInt();
+                        long rMtime = in.readLong();
+                        long rSize = in.readLong();
+                        long pMtime = in.readLong();
+                        long pSize = in.readLong();
+                        int inhab = in.readInt();
+                        int poi = in.readInt();
+                        int be = in.readInt();
+                        int wordMask = in.readUnsignedShort();
+                        long[] bits = new long[16];
+                        for (int w = 0; w < 16; w++) {
+                            if ((wordMask & (1 << w)) != 0) {
+                                bits[w] = in.readLong();
+                            }
+                        }
+                        map.put(chunkKey(rx, rz), new CachedRegionSeeds(
+                                rx, rz, rMtime, rSize, pMtime, pSize, inhab, poi, be, bits
+                        ));
+                    }
+                    return map;
                 }
             }
-        } catch (EOFException ignore) {
-        } catch (IOException ex) {
-            Logger.global.logDebug("ActivityMaskScanner: failed reading " + path + ": " + ex.getMessage());
+        } catch (Exception ex) {
+            Logger.global.logDebug("ActivityMaskScanner: ignoring unreadable seed cache: " + ex);
+            return Map.of();
+        }
+    }
+
+    static void writeSeedCache(ItemStorage storage, long minInhabitedTime, Collection<CachedRegionSeeds> entries) {
+        try {
+            List<CachedRegionSeeds> sorted = new ArrayList<>(entries);
+            sorted.sort(Comparator.comparingInt((CachedRegionSeeds c) -> c.rx).thenComparingInt(c -> c.rz));
+            storage.write((OutputStream rawOut) -> {
+                DataOutputStream out = new DataOutputStream(rawOut);
+                out.writeByte(SEED_CACHE_MAGIC_0);
+                out.writeByte(SEED_CACHE_MAGIC_1);
+                out.writeByte(SEED_CACHE_VERSION);
+                out.writeLong(minInhabitedTime);
+                out.writeInt(sorted.size());
+                for (CachedRegionSeeds c : sorted) {
+                    out.writeInt(c.rx);
+                    out.writeInt(c.rz);
+                    out.writeLong(c.regMtimeMs);
+                    out.writeLong(c.regSize);
+                    out.writeLong(c.poiMtimeMs);
+                    out.writeLong(c.poiSize);
+                    out.writeInt(c.inhabHits);
+                    out.writeInt(c.poiHits);
+                    out.writeInt(c.beHits);
+                    int wordMask = 0;
+                    for (int w = 0; w < 16; w++) {
+                        if (c.seedBits[w] != 0L) wordMask |= (1 << w);
+                    }
+                    out.writeShort(wordMask);
+                    for (int w = 0; w < 16; w++) {
+                        if ((wordMask & (1 << w)) != 0) {
+                            out.writeLong(c.seedBits[w]);
+                        }
+                    }
+                }
+                out.flush();
+            });
+        } catch (Exception ex) {
+            Logger.global.logWarning("ActivityMaskScanner: failed saving seed cache: " + ex);
+        }
+    }
+
+    /**
+     * Reusable per-worker whole-region sequential reader + zero-allocation streaming binary NBT scanner.
+     */
+    static final class FastNbtScanner implements AutoCloseable {
+        private static final int MAX_WHOLE_FILE_BYTES = 32 * 1024 * 1024;
+        private static final byte[] INHABITED_TIME_UTF8 = "InhabitedTime".getBytes(StandardCharsets.UTF_8);
+        private static final byte[] BLOCK_ENTITIES_UTF8 = "block_entities".getBytes(StandardCharsets.UTF_8);
+        private static final byte[] LOOT_TABLE_UTF8 = "LootTable".getBytes(StandardCharsets.UTF_8);
+        private static final byte[] ECTIONS_UTF8 = "ections".getBytes(StandardCharsets.UTF_8);
+        private static final byte[] ECORDS_UTF8 = "ecords".getBytes(StandardCharsets.UTF_8);
+
+        static final class ChunkScanResult {
+            boolean valid;
+            boolean hasInhabited;
+            long inhabitedTime;
+            boolean hasPlayerBe;
+        }
+
+        @FunctionalInterface
+        interface WorldChunkVisitor {
+            void visit(int lx, int lz, ChunkScanResult result);
+        }
+
+        @FunctionalInterface
+        interface PoiChunkVisitor {
+            void visitHit(int lx, int lz);
+        }
+
+        private byte[] fileBuf = new byte[1024 * 1024];
+        private final long[] sectorTable = new long[1024];
+        private final Inflater inflater = new Inflater(false);
+        private final byte[] inflateBuf = new byte[16384];
+        private final byte[] nameBuf = new byte[64];
+        private final ChunkScanResult result = new ChunkScanResult();
+
+        private byte[] rawBuf = inflateBuf;
+        private int pos;
+        private int limit;
+        private boolean useInflater;
+        private @Nullable InputStream fallbackStream;
+
+        boolean scanWorldRegionFile(Path path, WorldChunkVisitor visitor) {
+            return scanRegionFileInternal(path, (buf, off, len, compType, lx, lz) -> {
+                scanRegionChunkPayload(buf, off, len, compType);
+                if (result.valid) {
+                    visitor.visit(lx, lz, result);
+                }
+            });
+        }
+
+        boolean scanPoiRegionFile(Path path, PoiChunkVisitor visitor) {
+            return scanRegionFileInternal(path, (buf, off, len, compType, lx, lz) -> {
+                if (scanPoiChunkPayload(buf, off, len, compType)) {
+                    visitor.visitHit(lx, lz);
+                }
+            });
+        }
+
+        @FunctionalInterface
+        private interface RawChunkHandler {
+            void handle(byte[] buf, int payloadOff, int payloadLen, int compType, int lx, int lz) throws IOException;
+        }
+
+        private boolean scanRegionFileInternal(Path path, RawChunkHandler handler) {
+            try (FileChannel ch = FileChannel.open(path, StandardOpenOption.READ)) {
+                long fileSize = ch.size();
+                if (fileSize < 8192L) return true;
+
+                if (fileSize <= MAX_WHOLE_FILE_BYTES) {
+                    int totalBytes = (int) fileSize;
+                    if (fileBuf.length < totalBytes) {
+                        fileBuf = new byte[Math.min(MAX_WHOLE_FILE_BYTES, Integer.highestOneBit(totalBytes - 1) << 1)];
+                        if (fileBuf.length < totalBytes) fileBuf = new byte[totalBytes];
+                    }
+                    readFullyChannel(ch, 0L, fileBuf, totalBytes);
+
+                    int count = extractSortedSectors(fileBuf, totalBytes);
+                    for (int idx = 0; idx < count; idx++) {
+                        long entry = sectorTable[idx];
+                        int sectorOffset = (int) (entry >>> 20);
+                        int chunkIdx = (int) (entry & 0x3FFL);
+                        int byteOffset = sectorOffset << 12;
+                        if (byteOffset + 5 > totalBytes) continue;
+                        int len = readIntBE(fileBuf, byteOffset);
+                        int compType = fileBuf[byteOffset + 4] & 0xFF;
+                        if (len <= 1 || byteOffset + 4 + len > totalBytes) continue;
+                        int lx = chunkIdx & 31;
+                        int lz = chunkIdx >>> 5;
+                        try {
+                            handler.handle(fileBuf, byteOffset + 5, len - 1, compType, lx, lz);
+                        } catch (Exception ex) {
+                            Logger.global.logDebug("ActivityMaskScanner skipped unreadable chunk: " + ex);
+                        }
+                    }
+                } else {
+                    // Fallback for oversized (>32 MiB) modded region files: read 4 KiB header, then sequential sorted chunks
+                    readFullyChannel(ch, 0L, fileBuf, 4096);
+                    int count = extractSortedSectors(fileBuf, fileSize);
+                    for (int idx = 0; idx < count; idx++) {
+                        long entry = sectorTable[idx];
+                        long byteOffset = (entry >>> 20) << 12;
+                        int sectorCount = (int) ((entry >>> 10) & 0x3FFL);
+                        int chunkIdx = (int) (entry & 0x3FFL);
+                        int maxBytes = sectorCount << 12;
+                        if (byteOffset + 5 > fileSize || maxBytes < 5) continue;
+                        int toRead = (int) Math.min((long) maxBytes, fileSize - byteOffset);
+                        if (fileBuf.length < toRead) fileBuf = new byte[toRead];
+                        readFullyChannel(ch, byteOffset, fileBuf, toRead);
+                        int len = readIntBE(fileBuf, 0);
+                        int compType = fileBuf[4] & 0xFF;
+                        if (len <= 1 || 4 + len > toRead) continue;
+                        try {
+                            handler.handle(fileBuf, 5, len - 1, compType, chunkIdx & 31, chunkIdx >>> 5);
+                        } catch (Exception ex) {
+                            Logger.global.logDebug("ActivityMaskScanner skipped unreadable chunk: " + ex);
+                        }
+                    }
+                }
+                return true;
+            } catch (EOFException ignore) {
+                return true;
+            } catch (IOException ex) {
+                Logger.global.logDebug("ActivityMaskScanner: failed reading " + path + ": " + ex.getMessage());
+                return false;
+            }
+        }
+
+        private int extractSortedSectors(byte[] header, long fileSize) {
+            int count = 0;
+            for (int i = 0; i < 1024; i++) {
+                int o = i << 2;
+                int sectorOffset = ((header[o] & 0xFF) << 16) | ((header[o + 1] & 0xFF) << 8) | (header[o + 2] & 0xFF);
+                int sectorCount = header[o + 3] & 0xFF;
+                if (sectorOffset < 2 || sectorCount == 0) continue;
+                if (((long) sectorOffset << 12) + 5L > fileSize) continue;
+                sectorTable[count++] = (((long) sectorOffset) << 20) | (((long) sectorCount) << 10) | i;
+            }
+            Arrays.sort(sectorTable, 0, count);
+            return count;
+        }
+
+        private static void readFullyChannel(FileChannel ch, long filePos, byte[] dst, int len) throws IOException {
+            ByteBuffer bb = ByteBuffer.wrap(dst, 0, len);
+            long p = filePos;
+            while (bb.hasRemaining()) {
+                int n = ch.read(bb, p);
+                if (n < 0) throw new EOFException();
+                p += n;
+            }
+        }
+
+        private static int readIntBE(byte[] b, int o) {
+            return ((b[o] & 0xFF) << 24)
+                    | ((b[o + 1] & 0xFF) << 16)
+                    | ((b[o + 2] & 0xFF) << 8)
+                    | (b[o + 3] & 0xFF);
+        }
+
+        ChunkScanResult scanRegionChunkPayload(byte[] src, int off, int len, int compType) throws IOException {
+            switch (compType) {
+                case 2 -> {
+                    resetDeflate(src, off, len);
+                    parseRegionRoot();
+                }
+                case 3 -> {
+                    resetRaw(src, off, len);
+                    parseRegionRoot();
+                }
+                case 1 -> {
+                    try (InputStream in = Compression.GZIP.decompress(new ByteArrayInputStream(src, off, len))) {
+                        resetStream(in);
+                        parseRegionRoot();
+                    }
+                }
+                case 4 -> {
+                    try (InputStream in = Compression.LZ4.decompress(new ByteArrayInputStream(src, off, len))) {
+                        resetStream(in);
+                        parseRegionRoot();
+                    }
+                }
+                default -> {
+                    result.valid = false;
+                    result.hasInhabited = false;
+                    result.inhabitedTime = 0L;
+                    result.hasPlayerBe = false;
+                }
+            }
+            return result;
+        }
+
+        boolean scanPoiChunkPayload(byte[] src, int off, int len, int compType) throws IOException {
+            return switch (compType) {
+                case 2 -> {
+                    resetDeflate(src, off, len);
+                    yield parsePoiRoot();
+                }
+                case 3 -> {
+                    resetRaw(src, off, len);
+                    yield parsePoiRoot();
+                }
+                case 1 -> {
+                    try (InputStream in = Compression.GZIP.decompress(new ByteArrayInputStream(src, off, len))) {
+                        resetStream(in);
+                        yield parsePoiRoot();
+                    }
+                }
+                case 4 -> {
+                    try (InputStream in = Compression.LZ4.decompress(new ByteArrayInputStream(src, off, len))) {
+                        resetStream(in);
+                        yield parsePoiRoot();
+                    }
+                }
+                default -> false;
+            };
+        }
+
+        private void parseRegionRoot() throws IOException {
+            result.valid = false;
+            result.hasInhabited = false;
+            result.inhabitedTime = 0L;
+            result.hasPlayerBe = false;
+
+            int rootType = readUnsignedByte();
+            if (rootType != 10) return;
+            skipBytes(readUnsignedShort());
+            result.valid = true;
+
+            boolean seenInhabited = false;
+            boolean seenBe = false;
+            while (!(seenInhabited && seenBe)) {
+                int type = readUnsignedByte();
+                if (type == 0) break;
+                int nameLen = readUnsignedShort();
+                if (nameLen == 13 && type >= 1 && type <= 6) {
+                    readFully(nameBuf, 0, 13);
+                    if (matches(nameBuf, 0, INHABITED_TIME_UTF8, 13)) {
+                        result.inhabitedTime = readNumberAsLong(type);
+                        result.hasInhabited = true;
+                        seenInhabited = true;
+                        continue;
+                    }
+                    skipPayload(type, 1);
+                } else if (nameLen == 14 && type == 9) {
+                    readFully(nameBuf, 0, 14);
+                    if (matches(nameBuf, 0, BLOCK_ENTITIES_UTF8, 14)) {
+                        result.hasPlayerBe = parseBlockEntitiesList(seenInhabited);
+                        seenBe = true;
+                        continue;
+                    }
+                    skipPayload(type, 1);
+                } else {
+                    skipBytes(nameLen);
+                    skipPayload(type, 1);
+                }
+            }
+        }
+
+        private boolean parseBlockEntitiesList(boolean canExitChunkImmediately) throws IOException {
+            int elemType = readUnsignedByte();
+            int count = readInt();
+            if (count <= 0 || elemType == 0) return false;
+            if (elemType != 10) {
+                skipListElements(elemType, count, 2);
+                return false;
+            }
+            boolean found = false;
+            for (int i = 0; i < count; i++) {
+                if (found) {
+                    skipCompoundBody(2);
+                    continue;
+                }
+                boolean hasLootTable = false;
+                boolean isPlayerBe = false;
+                while (true) {
+                    int fType = readUnsignedByte();
+                    if (fType == 0) break;
+                    int fNameLen = readUnsignedShort();
+                    if (fNameLen == 2 && fType == 8) {
+                        readFully(nameBuf, 0, 2);
+                        if (nameBuf[0] == 'i' && nameBuf[1] == 'd') {
+                            int idLen = readUnsignedShort();
+                            if (idLen > 0 && idLen <= nameBuf.length) {
+                                readFully(nameBuf, 0, idLen);
+                                isPlayerBe = isPlayerBeBytes(nameBuf, idLen);
+                            } else {
+                                skipBytes(idLen);
+                            }
+                            continue;
+                        }
+                        skipPayload(fType, 3);
+                    } else if (fNameLen == 9) {
+                        readFully(nameBuf, 0, 9);
+                        if (matches(nameBuf, 0, LOOT_TABLE_UTF8, 9)) {
+                            hasLootTable = true;
+                        }
+                        skipPayload(fType, 3);
+                    } else {
+                        skipBytes(fNameLen);
+                        skipPayload(fType, 3);
+                    }
+                }
+                if (isPlayerBe && !hasLootTable) {
+                    if (canExitChunkImmediately) return true;
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        private boolean parsePoiRoot() throws IOException {
+            int rootType = readUnsignedByte();
+            if (rootType != 10) return false;
+            skipBytes(readUnsignedShort());
+
+            while (true) {
+                int type = readUnsignedByte();
+                if (type == 0) return false;
+                int nameLen = readUnsignedShort();
+                if (nameLen == 8 && type == 10) {
+                    readFully(nameBuf, 0, 8);
+                    if ((nameBuf[0] == 's' || nameBuf[0] == 'S') && matches(nameBuf, 1, ECTIONS_UTF8, 7)) {
+                        while (true) {
+                            int secType = readUnsignedByte();
+                            if (secType == 0) return false;
+                            skipBytes(readUnsignedShort());
+                            if (secType != 10) {
+                                skipPayload(secType, 2);
+                                continue;
+                            }
+                            if (parsePoiSectionCompound()) return true;
+                        }
+                    }
+                    skipPayload(type, 1);
+                } else {
+                    skipBytes(nameLen);
+                    skipPayload(type, 1);
+                }
+            }
+        }
+
+        private boolean parsePoiSectionCompound() throws IOException {
+            while (true) {
+                int fType = readUnsignedByte();
+                if (fType == 0) return false;
+                int fNameLen = readUnsignedShort();
+                if (fNameLen == 7 && fType == 9) {
+                    readFully(nameBuf, 0, 7);
+                    if ((nameBuf[0] == 'r' || nameBuf[0] == 'R') && matches(nameBuf, 1, ECORDS_UTF8, 6)) {
+                        int elemType = readUnsignedByte();
+                        int count = readInt();
+                        if (count <= 0 || elemType == 0) continue;
+                        if (elemType != 10) {
+                            skipListElements(elemType, count, 3);
+                            continue;
+                        }
+                        for (int i = 0; i < count; i++) {
+                            if (parsePoiRecordCompound()) return true;
+                        }
+                        continue;
+                    }
+                    skipPayload(fType, 3);
+                } else {
+                    skipBytes(fNameLen);
+                    skipPayload(fType, 3);
+                }
+            }
+        }
+
+        private boolean parsePoiRecordCompound() throws IOException {
+            while (true) {
+                int rType = readUnsignedByte();
+                if (rType == 0) return false;
+                int rNameLen = readUnsignedShort();
+                if (rNameLen == 4 && rType == 8) {
+                    readFully(nameBuf, 0, 4);
+                    if (nameBuf[0] == 't' && nameBuf[1] == 'y' && nameBuf[2] == 'p' && nameBuf[3] == 'e') {
+                        int valLen = readUnsignedShort();
+                        if (valLen > 0 && valLen <= nameBuf.length) {
+                            readFully(nameBuf, 0, valLen);
+                            if (isPlayerPoiBytes(nameBuf, valLen)) return true;
+                        } else {
+                            skipBytes(valLen);
+                        }
+                        continue;
+                    }
+                    skipPayload(rType, 4);
+                } else {
+                    skipBytes(rNameLen);
+                    skipPayload(rType, 4);
+                }
+            }
+        }
+
+        private static boolean matches(byte[] buf, int bufOff, byte[] target, int len) {
+            return Arrays.equals(buf, bufOff, bufOff + len, target, 0, len);
+        }
+
+        private static boolean isPlayerBeBytes(byte[] buf, int len) {
+            for (byte[] cand : PLAYER_BE_UTF8) {
+                if (cand.length == len && Arrays.equals(buf, 0, len, cand, 0, len)) return true;
+            }
+            return false;
+        }
+
+        private static boolean isPlayerPoiBytes(byte[] buf, int len) {
+            for (byte[] cand : PLAYER_POI_UTF8) {
+                if (cand.length == len && Arrays.equals(buf, 0, len, cand, 0, len)) return true;
+            }
+            return false;
+        }
+
+        private long readNumberAsLong(int tagType) throws IOException {
+            return switch (tagType) {
+                case 1 -> (byte) readUnsignedByte();
+                case 2 -> (short) readUnsignedShort();
+                case 3 -> readInt();
+                case 4 -> readLong();
+                case 5 -> (long) Float.intBitsToFloat(readInt());
+                case 6 -> (long) Double.longBitsToDouble(readLong());
+                default -> throw new IOException("Non-numeric NBT tag: " + tagType);
+            };
+        }
+
+        private void skipPayload(int tagType, int depth) throws IOException {
+            if (depth > 512) throw new IOException("NBT nesting depth exceeded 512");
+            switch (tagType) {
+                case 0 -> {}
+                case 1 -> skipBytes(1);
+                case 2 -> skipBytes(2);
+                case 3, 5 -> skipBytes(4);
+                case 4, 6 -> skipBytes(8);
+                case 7 -> {
+                    int len = readInt();
+                    if (len < 0) throw new IOException("Negative byte array length: " + len);
+                    skipBytes(len);
+                }
+                case 8 -> skipBytes(readUnsignedShort());
+                case 9 -> {
+                    int elemType = readUnsignedByte();
+                    int count = readInt();
+                    if (count > 0 && elemType != 0) {
+                        skipListElements(elemType, count, depth + 1);
+                    }
+                }
+                case 10 -> skipCompoundBody(depth + 1);
+                case 11 -> {
+                    int len = readInt();
+                    if (len < 0) throw new IOException("Negative int array length: " + len);
+                    skipBytes((long) len << 2);
+                }
+                case 12 -> {
+                    int len = readInt();
+                    if (len < 0) throw new IOException("Negative long array length: " + len);
+                    skipBytes((long) len << 3);
+                }
+                default -> throw new IOException("Unknown NBT tag type: " + tagType);
+            }
+        }
+
+        private void skipListElements(int elemType, int count, int depth) throws IOException {
+            switch (elemType) {
+                case 1 -> skipBytes(count);
+                case 2 -> skipBytes((long) count << 1);
+                case 3, 5 -> skipBytes((long) count << 2);
+                case 4, 6 -> skipBytes((long) count << 3);
+                default -> {
+                    for (int i = 0; i < count; i++) {
+                        skipPayload(elemType, depth);
+                    }
+                }
+            }
+        }
+
+        private void skipCompoundBody(int depth) throws IOException {
+            if (depth > 512) throw new IOException("NBT nesting depth exceeded 512");
+            while (true) {
+                int subType = readUnsignedByte();
+                if (subType == 0) break;
+                skipBytes(readUnsignedShort());
+                skipPayload(subType, depth);
+            }
+        }
+
+        private void resetRaw(byte[] data, int offset, int length) {
+            this.useInflater = false;
+            this.fallbackStream = null;
+            this.rawBuf = data;
+            this.pos = offset;
+            this.limit = offset + length;
+        }
+
+        private void resetDeflate(byte[] compressed, int offset, int length) {
+            this.inflater.reset();
+            this.inflater.setInput(compressed, offset, length);
+            this.useInflater = true;
+            this.fallbackStream = null;
+            this.rawBuf = this.inflateBuf;
+            this.pos = 0;
+            this.limit = 0;
+        }
+
+        private void resetStream(InputStream in) {
+            this.useInflater = false;
+            this.fallbackStream = in;
+            this.rawBuf = this.inflateBuf;
+            this.pos = 0;
+            this.limit = 0;
+        }
+
+        private boolean fill() throws IOException {
+            if (useInflater) {
+                try {
+                    while (true) {
+                        if (inflater.finished() || inflater.needsDictionary()) return false;
+                        int n = inflater.inflate(inflateBuf, 0, inflateBuf.length);
+                        if (n > 0) {
+                            pos = 0;
+                            limit = n;
+                            return true;
+                        }
+                        if (inflater.needsInput()) return false;
+                    }
+                } catch (DataFormatException ex) {
+                    throw new IOException("Invalid zlib stream", ex);
+                }
+            }
+            if (fallbackStream != null) {
+                int n = fallbackStream.read(inflateBuf, 0, inflateBuf.length);
+                if (n <= 0) return false;
+                pos = 0;
+                limit = n;
+                return true;
+            }
+            return false;
+        }
+
+        private int readUnsignedByte() throws IOException {
+            if (pos >= limit && !fill()) throw new EOFException();
+            return rawBuf[pos++] & 0xFF;
+        }
+
+        private int readUnsignedShort() throws IOException {
+            if (limit - pos >= 2) {
+                int v = ((rawBuf[pos] & 0xFF) << 8) | (rawBuf[pos + 1] & 0xFF);
+                pos += 2;
+                return v;
+            }
+            return (readUnsignedByte() << 8) | readUnsignedByte();
+        }
+
+        private int readInt() throws IOException {
+            if (limit - pos >= 4) {
+                int p = pos;
+                byte[] b = rawBuf;
+                int v = ((b[p] & 0xFF) << 24)
+                        | ((b[p + 1] & 0xFF) << 16)
+                        | ((b[p + 2] & 0xFF) << 8)
+                        | (b[p + 3] & 0xFF);
+                pos = p + 4;
+                return v;
+            }
+            return (readUnsignedByte() << 24)
+                    | (readUnsignedByte() << 16)
+                    | (readUnsignedByte() << 8)
+                    | readUnsignedByte();
+        }
+
+        private long readLong() throws IOException {
+            if (limit - pos >= 8) {
+                int p = pos;
+                byte[] b = rawBuf;
+                long hi = ((b[p] & 0xFFL) << 24) | ((b[p + 1] & 0xFFL) << 16) | ((b[p + 2] & 0xFFL) << 8) | (b[p + 3] & 0xFFL);
+                long lo = ((b[p + 4] & 0xFFL) << 24) | ((b[p + 5] & 0xFFL) << 16) | ((b[p + 6] & 0xFFL) << 8) | (b[p + 7] & 0xFFL);
+                pos = p + 8;
+                return (hi << 32) | lo;
+            }
+            long hi = readInt() & 0xFFFFFFFFL;
+            long lo = readInt() & 0xFFFFFFFFL;
+            return (hi << 32) | lo;
+        }
+
+        private void readFully(byte[] dst, int off, int len) throws IOException {
+            while (len > 0) {
+                if (pos >= limit && !fill()) throw new EOFException();
+                int avail = Math.min(len, limit - pos);
+                System.arraycopy(rawBuf, pos, dst, off, avail);
+                pos += avail;
+                off += avail;
+                len -= avail;
+            }
+        }
+
+        private void skipBytes(long n) throws IOException {
+            while (n > 0) {
+                if (pos >= limit && !fill()) throw new EOFException();
+                int avail = (int) Math.min(n, (long) (limit - pos));
+                pos += avail;
+                n -= avail;
+            }
+        }
+
+        @Override
+        public void close() {
+            inflater.end();
         }
     }
 

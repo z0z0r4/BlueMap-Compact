@@ -53,7 +53,7 @@ abstract class CellStorage<T extends CellStorage.Cell> {
         BLUE_NBT.register(TypeToken.of(TileState[].class), new PalettedArrayAdapter<>(BLUE_NBT, TileState.class));
     }
 
-    private static final int CACHE_SIZE = 4;
+    private static final int CACHE_SIZE = 64;
 
     @Getter private final GridStorage storage;
     private final Class<T> type;

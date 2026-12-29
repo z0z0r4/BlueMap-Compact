@@ -52,6 +52,9 @@ public class MapUpdatePreparationTask implements MapRenderTask {
     private final Consumer<MapUpdateTask> taskConsumer;
 
     private volatile boolean hasMoreWork, cancelled;
+    private volatile boolean scanningActivityMask;
+    private volatile int phaseDoneRegions, phaseTotalRegions;
+    private volatile double progress;
 
     @Builder
     protected MapUpdatePreparationTask(
@@ -104,28 +107,78 @@ public class MapUpdatePreparationTask implements MapRenderTask {
     }
 
     @Override
+    public double estimateProgress() {
+        if (!hasMoreWork) return 1d;
+        return progress;
+    }
+
+    @Override
     public void cancel() {
         cancelled = true;
     }
 
     @Override
     public String getDescription() {
+        int total = this.phaseTotalRegions;
+        if (this.scanningActivityMask && total > 0) {
+            return "scanning activity mask for map '%s' (%d/%d regions)".formatted(
+                    map.getId(), this.phaseDoneRegions, total
+            );
+        }
+        if (total > 0 && hasMoreWork) {
+            return "preparing map '%s' update (%d/%d regions)".formatted(
+                    map.getId(), this.phaseDoneRegions, total
+            );
+        }
         return "preparing map '%s' update".formatted(map.getId());
     }
 
     private Collection<RenderTask> createTasks(Collection<Vector2i> regions, boolean commitHiddenMasks) {
-        ActivityMaskScanner activityMask = map.getActivityMask();
+        boolean activityEnabled = map.getMapSettings().isActivityMaskEnabled();
+        this.scanningActivityMask = activityEnabled;
+        ActivityMaskScanner activityMask = map.getActivityMask((done, total) -> {
+            this.phaseDoneRegions = done;
+            this.phaseTotalRegions = total;
+            if (total > 0) {
+                this.progress = Math.clamp((done / (double) total) * 0.92d, 0d, 0.92d);
+            }
+        });
+        this.scanningActivityMask = false;
+
         boolean wantFill = map.getMapSettings().isLowresFillMasked();
         boolean canPreExcludeInactive = (activityMask != null && !wantFill && force == TileUpdateStrategy.FORCE_NONE);
         Grid regionGrid = map.getWorld().getRegionGrid();
         Grid chunkGrid = map.getWorld().getChunkGrid();
         Grid tileGrid = map.getHiresModelManager().getTileGrid();
-        int nowSec = (int) (System.currentTimeMillis() / 1000);
 
-        ArrayList<WorldRegionUpdateTask> regionTasks = new ArrayList<>(regions.size());
+        // Sort regions by CellStorage cell locality ((rx>>6, rz>>6) -> (rx>>3, rz>>3) -> (rx, rz))
+        // so MapRegionState & MapTileState cells are read sequentially once instead of thrashing LRU cache!
+        ArrayList<Vector2i> sortedRegions = new ArrayList<>(regions);
+        sortedRegions.sort((a, b) -> {
+            int arx6 = a.getX() >> 6, brx6 = b.getX() >> 6;
+            if (arx6 != brx6) return Integer.compare(arx6, brx6);
+            int arz6 = a.getY() >> 6, brz6 = b.getY() >> 6;
+            if (arz6 != brz6) return Integer.compare(arz6, brz6);
+            int arx3 = a.getX() >> 3, brx3 = b.getX() >> 3;
+            if (arx3 != brx3) return Integer.compare(arx3, brx3);
+            int arz3 = a.getY() >> 3, brz3 = b.getY() >> 3;
+            if (arz3 != brz3) return Integer.compare(arz3, brz3);
+            int cx = Integer.compare(a.getX(), b.getX());
+            return cx != 0 ? cx : Integer.compare(a.getY(), b.getY());
+        });
+
+        int totalRegions = sortedRegions.size();
+        this.phaseTotalRegions = totalRegions;
+        this.phaseDoneRegions = 0;
+
+        ArrayList<WorldRegionUpdateTask> regionTasks = new ArrayList<>(totalRegions);
         int preExcludedRegions = 0;
+        double basePrepProgress = activityEnabled ? 0.92d : 0d;
+        double prepSpan = 1d - basePrepProgress;
 
-        for (Vector2i region : regions) {
+        for (int rIdx = 0; rIdx < totalRegions; rIdx++) {
+            Vector2i region = sortedRegions.get(rIdx);
+            long regionLastUpdated = map.getMapRegionState().get(region.getX(), region.getY());
             Vector2i tileMin = regionGrid.getCellMin(region, tileGrid);
             Vector2i tileMax = regionGrid.getCellMax(region, tileGrid);
             boolean anyRegionWork = !canPreExcludeInactive;
@@ -177,29 +230,22 @@ public class MapUpdatePreparationTask implements MapRenderTask {
                 }
             }
 
+            if ((rIdx & 63) == 0 || rIdx + 1 == totalRegions) {
+                this.phaseDoneRegions = rIdx + 1;
+                this.progress = Math.clamp(basePrepProgress + prepSpan * ((rIdx + 1) / (double) totalRegions), 0d, 1d);
+            }
+
             if (!anyRegionWork) {
                 preExcludedRegions++;
-                if (map.getMapRegionState().get(region.getX(), region.getY()) <= 0) {
-                    for (int tx = tileMin.getX(); tx <= tileMax.getX(); tx++) {
-                        for (int tz = tileMin.getY(); tz <= tileMax.getY(); tz++) {
-                            Vector2i tile = new Vector2i(tx, tz);
-                            TileState oldState = map.getMapTileState().get(tx, tz).getState();
-                            boolean inside = map.getMapSettings().isInsideRenderBoundaries(tile, tileGrid, true);
-                            TileState target = inside ? TileState.LOW_INHABITED_TIME : TileState.OUT_OF_BOUNDS;
-                            if (oldState != target) {
-                                map.getMapTileState().set(tx, tz, new TileInfoRegion.TileInfo(nowSec, target));
-                            }
-                        }
-                    }
-                    map.getMapRegionState().set(region.getX(), region.getY(), nowSec);
-                } else if (map.getMapSettings().isCheckForRemovedRegions()
+                if (regionLastUpdated > 0
+                        && map.getMapSettings().isCheckForRemovedRegions()
                         && !map.getWorld().getRegion(region.getX(), region.getY()).exists()) {
                     map.getMapRegionState().delete(region.getX(), region.getY());
                 }
                 continue;
             }
 
-            regionTasks.add(new WorldRegionUpdateTask(map, region, force, Math.max(0.005d, regionWork)));
+            regionTasks.add(new WorldRegionUpdateTask(map, region, force, Math.max(0.005d, regionWork), regionLastUpdated));
         }
 
         if (preExcludedRegions > 0) {

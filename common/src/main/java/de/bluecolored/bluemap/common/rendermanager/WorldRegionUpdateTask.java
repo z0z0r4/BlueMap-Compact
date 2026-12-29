@@ -94,10 +94,15 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
     }
 
     public WorldRegionUpdateTask(BmMap map, Vector2i regionPos, TileUpdateStrategy force, double workWeight) {
+        this(map, regionPos, force, workWeight, -1L);
+    }
+
+    public WorldRegionUpdateTask(BmMap map, Vector2i regionPos, TileUpdateStrategy force, double workWeight, long knownRegionLastUpdated) {
         this.map = map;
         this.regionPos = regionPos;
         this.force = force;
         this.workWeight = Math.max(0d, workWeight);
+        this.regionLastUpdated = knownRegionLastUpdated;
 
         this.nextTileX = 0;
         this.nextTileZ = 0;

@@ -67,6 +67,7 @@ public class BmMap {
 
     private static final long SAVE_DEBOUNCE_MILLIS = 15_000;
     private static final String HIDDEN_MASKS_STATE_FILE = "hidden-masks.dat";
+    private static final String ACTIVITY_SEEDS_STATE_FILE = "activity-seeds.dat";
 
     private static final Gson GSON = ResourcesGson.addAdapter(new GsonBuilder())
             .setFieldNamingPolicy(FieldNamingPolicy.IDENTITY)
@@ -89,6 +90,7 @@ public class BmMap {
     private final HiresModelManager hiresModelManager;
     private final LowresTileManager lowresTileManager;
     @Getter(AccessLevel.NONE) private final int renderThreadCount;
+    @Getter(AccessLevel.NONE) private final Object activityMaskLock = new Object();
     @Getter(AccessLevel.NONE) private volatile @Nullable ActivityMaskScanner activityMask;
     @Getter(AccessLevel.NONE) private volatile boolean activityMaskInitialized;
     @Getter(AccessLevel.NONE) private volatile Mask deltaHiddenMask;
@@ -211,17 +213,23 @@ public class BmMap {
     }
 
     public @Nullable ActivityMaskScanner getActivityMask() {
+        return getActivityMask(null);
+    }
+
+    public @Nullable ActivityMaskScanner getActivityMask(@Nullable ActivityMaskScanner.ProgressListener progressListener) {
         if (!mapSettings.isActivityMaskEnabled()) return null;
         ActivityMaskScanner cached = this.activityMask;
         if (activityMaskInitialized) return cached;
-        synchronized (this) {
+        synchronized (this.activityMaskLock) {
             if (!activityMaskInitialized) {
                 this.activityMask = ActivityMaskScanner.scan(
                         world,
                         mapSettings.getRenderMask(),
                         mapSettings.getActivityMinInhabitedTime(),
                         mapSettings.getActivityRadius(),
-                        renderThreadCount
+                        renderThreadCount,
+                        storage.renderStateMeta(ACTIVITY_SEEDS_STATE_FILE),
+                        progressListener
                 );
                 this.activityMaskInitialized = true;
             }
