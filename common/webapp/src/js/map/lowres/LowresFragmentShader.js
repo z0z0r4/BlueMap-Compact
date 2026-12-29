@@ -90,7 +90,8 @@ void main() {
 	vec4 color = texture(textureImage, posToColorUV(vPosition.xz));
 	vec4 meta = texture(textureImage, posToMetaUV(vPosition.xz));
 	bool isVoid = (color.a == 0.0 || meta.a < 0.5);
-	if (distance < 800.0 && isVoid) discard;
+	bool isFullValid = (color.a >= 0.999 && meta.a >= 0.5);
+	if (distance < 800.0 && (isVoid || color.a < 0.5)) discard;
 	
 	// blend out lowres if too close
 	if (lod > 1.0 && vDistance < 10.0 * lodScale * lod) discard;
@@ -102,34 +103,40 @@ void main() {
 	}
 	
 	float height = metaToHeight(meta);
+	bool hasValidHeight = isFullValid && height >= -512.0 && height <= 1024.0;
 	
-	vec2 posX = vPosition.xz + vec2(1.0, 0.0);
-	vec2 posZ = vPosition.xz + vec2(0.0, 1.0);
-	vec4 colorX = texture(textureImage, posToColorUV(posX));
-	vec4 metaX = texture(textureImage, posToMetaUV(posX));
-	float heightX = (colorX.a == 0.0 || metaX.a < 0.5) ? height : metaToHeight(metaX);
-	vec4 colorZ = texture(textureImage, posToColorUV(posZ));
-	vec4 metaZ = texture(textureImage, posToMetaUV(posZ));
-	float heightZ = (colorZ.a == 0.0 || metaZ.a < 0.5) ? height : metaToHeight(metaZ);
-	float heightDiff = ((height - heightX) + (height - heightZ)) / lodScale;
-	float shade = clamp(heightDiff * 0.06, -0.2, 0.04);
-	
+	float shade = 0.0;
 	float ao = 0.0;
 	float aoStrength = 0.0;
 	float distFac = smoothstep(200.0, 600.0, distance);
-	if(lod == 1.0) {
-		aoStrength = smoothstep(PI - 0.8, PI - 0.2, acos(-clamp(viewMatrix[1][2], 0.0, 1.0)));
-		aoStrength *= 1.0 - distFac;
+	if (hasValidHeight) {
+		vec2 posX = vPosition.xz + vec2(1.0, 0.0);
+		vec2 posZ = vPosition.xz + vec2(0.0, 1.0);
+		vec4 colorX = texture(textureImage, posToColorUV(posX));
+		vec4 metaX = texture(textureImage, posToMetaUV(posX));
+		float hx = metaToHeight(metaX);
+		float heightX = (colorX.a >= 0.999 && metaX.a >= 0.5 && hx >= -512.0 && hx <= 1024.0) ? hx : height;
+		vec4 colorZ = texture(textureImage, posToColorUV(posZ));
+		vec4 metaZ = texture(textureImage, posToMetaUV(posZ));
+		float hz = metaToHeight(metaZ);
+		float heightZ = (colorZ.a >= 0.999 && metaZ.a >= 0.5 && hz >= -512.0 && hz <= 1024.0) ? hz : height;
+		float heightDiff = ((height - heightX) + (height - heightZ)) / lodScale;
+		shade = clamp(heightDiff * 0.06, -0.2, 0.04);
 		
-		if (aoStrength > 0.0) { 
-			const float r = 3.0;
-			const float step = 0.2;
-			const float o = step / r * 0.1;
-			for (float vx = -r; vx <= r; vx++) {
-				for (float vz = -r; vz <= r; vz++) {
-					heightDiff = height - metaToHeight(texture(textureImage, posToMetaUV(vPosition.xz + vec2(vx * step, vz * step))));
-					if (heightDiff < 0.0) {
-						ao -= o;            
+		if (lod == 1.0) {
+			aoStrength = smoothstep(PI - 0.8, PI - 0.2, acos(-clamp(viewMatrix[1][2], 0.0, 1.0)));
+			aoStrength *= 1.0 - distFac;
+			
+			if (aoStrength > 0.0) { 
+				const float r = 3.0;
+				const float step = 0.2;
+				const float o = step / r * 0.1;
+				for (float vx = -r; vx <= r; vx++) {
+					for (float vz = -r; vz <= r; vz++) {
+						heightDiff = height - metaToHeight(texture(textureImage, posToMetaUV(vPosition.xz + vec2(vx * step, vz * step))));
+						if (heightDiff < 0.0) {
+							ao -= o;            
+						}
 					}
 				}
 			}
@@ -138,7 +145,7 @@ void main() {
 	
 	color.rgb += mix(shade, shade * 0.3 + ao, aoStrength);
 	
-	float blockLight = metaToLight(meta);
+	float blockLight = hasValidHeight ? metaToLight(meta) : 0.0;
 	float light = mix(blockLight, 15.0, sunlightStrength);
 	color.rgb *= mix(ambientLight, 1.0, light / 15.0);
 

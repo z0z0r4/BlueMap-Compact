@@ -54,14 +54,27 @@ vec2 posToMetaUV(vec2 pos) {
 	return vec2(pos.x / textureSize.x, pos.y / textureSize.y + 0.5);
 }
 
-float sampleHeightIfValid(vec2 pos, inout bool found, float current) {
-	if (found) return current;
+bool sampleValidHeight(vec2 pos, out float outH) {
 	vec2 p = clamp(pos, vec2(0.0), tileSize);
 	vec4 c = texture(textureImage, posToColorUV(p));
 	vec4 m = texture(textureImage, posToMetaUV(p));
-	if (c.a > 0.0 && m.a >= 0.5) {
+	if (c.a >= 0.999 && m.a >= 0.5) {
+		float h = metaToHeight(m);
+		if (h >= -512.0 && h <= 1024.0) {
+			outH = h;
+			return true;
+		}
+	}
+	outH = 0.0;
+	return false;
+}
+
+float sampleHeightIfValid(vec2 pos, inout bool found, float current) {
+	if (found) return current;
+	float h;
+	if (sampleValidHeight(pos, h)) {
 		found = true;
-		return metaToHeight(m);
+		return h;
 	}
 	return current;
 }
@@ -69,18 +82,12 @@ float sampleHeightIfValid(vec2 pos, inout bool found, float current) {
 void main() {
 	vPosition = position;
 
-	vec2 clampedPos = clamp(position.xz, vec2(0.0), tileSize);
-	vec4 color = texture(textureImage, posToColorUV(clampedPos));
-	vec4 meta = texture(textureImage, posToMetaUV(clampedPos));
-
 	float h = 0.0;
-	if (color.a > 0.0 && meta.a >= 0.5) {
-		h = metaToHeight(meta);
-	} else {
-		bool found = false;
-		for (int ri = 0; ri < 4; ri++) {
+	bool found = sampleValidHeight(position.xz, h);
+	if (!found) {
+		for (int ri = 0; ri < 6; ri++) {
 			if (found) break;
-			float r = (ri == 0) ? 4.0 : (ri == 1) ? 12.0 : (ri == 2) ? 24.0 : 36.0;
+			float r = (ri == 0) ? 2.0 : (ri == 1) ? 6.0 : (ri == 2) ? 12.0 : (ri == 3) ? 22.0 : (ri == 4) ? 36.0 : 52.0;
 			h = sampleHeightIfValid(position.xz + vec2( r,  0.0), found, h);
 			h = sampleHeightIfValid(position.xz + vec2(-r,  0.0), found, h);
 			h = sampleHeightIfValid(position.xz + vec2( 0.0,  r), found, h);

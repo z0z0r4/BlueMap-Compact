@@ -193,20 +193,28 @@ public class LowresLayer {
         for (int gX = 0; gX < groupCount.getX(); gX++) {
             for (int gY = 0; gY < groupCount.getY(); gY++) {
                 averageColor.set(0, 0, 0, 0, true);
-                averageHeight = 0;
-                averageBlockLight = 0;
+                float alphaWeightSum = 0f;
+                float weightedHeight = 0f;
+                float weightedLight = 0f;
                 count = 0;
                 for (int x = 0; x < lodFactor; x++) {
                     for (int y = 0; y < lodFactor; y++) {
                         count++;
-                        averageColor.add(tile.getColor(gX * lodFactor + x, gY * lodFactor + y, color).premultiplied());
-                        averageHeight += tile.getHeight(gX * lodFactor + x, gY * lodFactor + y);
-                        averageBlockLight += tile.getBlockLight(gX * lodFactor + x, gY * lodFactor + y);
+                        int px = gX * lodFactor + x;
+                        int py = gY * lodFactor + y;
+                        tile.getColor(px, py, color);
+                        float a = color.a;
+                        averageColor.add(color.premultiplied());
+                        if (a > 0f) {
+                            alphaWeightSum += a;
+                            weightedHeight += tile.getHeight(px, py) * a;
+                            weightedLight += tile.getBlockLight(px, py) * a;
+                        }
                     }
                 }
                 averageColor.div(count);
-                averageHeight /= count;
-                averageBlockLight /= count;
+                averageHeight = alphaWeightSum > 0f ? Math.round(weightedHeight / alphaWeightSum) : 0;
+                averageBlockLight = alphaWeightSum > 0f ? Math.round(weightedLight / alphaWeightSum) : 0;
 
                 this.nextLayer.set(
                         nextLodTileX,
