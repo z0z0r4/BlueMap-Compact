@@ -85,6 +85,7 @@ public class ProgressTracker {
         double deltaProgress = progress - lastProgress;
 
         if (deltaProgress < 0d) {
+            this.samples.clear();
             this.lastTime = now;
             this.lastProgress = progress;
             return;

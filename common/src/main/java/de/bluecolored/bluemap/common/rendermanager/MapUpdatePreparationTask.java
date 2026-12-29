@@ -51,7 +51,7 @@ public class MapUpdatePreparationTask implements MapRenderTask {
     private final TileUpdateStrategy force;
     private final Consumer<MapUpdateTask> taskConsumer;
 
-    private volatile boolean hasMoreWork, cancelled;
+    private volatile boolean hasMoreWork, completed, cancelled;
     private volatile boolean scanningActivityMask;
     private volatile int phaseDoneRegions, phaseTotalRegions;
     private volatile double progress;
@@ -78,27 +78,32 @@ public class MapUpdatePreparationTask implements MapRenderTask {
             if (!hasMoreWork) return;
             hasMoreWork = false;
         }
-        if (cancelled) return;
+        try {
+            if (cancelled) return;
 
-        // do work
-        boolean fullMapScope = (center == null || radius == null || radius < 0);
-        Collection<Vector2i> regions = findRegions();
-        if (regions == null) return;
-        if (regions.isEmpty()) {
-            if (fullMapScope && map.hasHiddenDelta()) {
-                map.commitHiddenMaskState();
-                map.save();
+            // do work
+            boolean fullMapScope = (center == null || radius == null || radius < 0);
+            Collection<Vector2i> regions = findRegions();
+            if (regions == null) return;
+            if (regions.isEmpty()) {
+                if (fullMapScope && map.hasHiddenDelta()) {
+                    map.commitHiddenMaskState();
+                    map.save();
+                }
+                return;
             }
-            return;
+
+            Collection<RenderTask> tasks = createTasks(regions, fullMapScope);
+            MapUpdateTask mapUpdateTask = new MapUpdateTask(map, tasks);
+
+            if (cancelled) return;
+
+            // return created task
+            taskConsumer.accept(mapUpdateTask);
+        } finally {
+            this.scanningActivityMask = false;
+            this.completed = true;
         }
-
-        Collection<RenderTask> tasks = createTasks(regions, fullMapScope);
-        MapUpdateTask mapUpdateTask = new MapUpdateTask(map, tasks);
-
-        if (cancelled) return;
-
-        // return created task
-        taskConsumer.accept(mapUpdateTask);
     }
 
     @Override
@@ -108,7 +113,7 @@ public class MapUpdatePreparationTask implements MapRenderTask {
 
     @Override
     public double estimateProgress() {
-        if (!hasMoreWork) return 1d;
+        if (completed) return 1d;
         return progress;
     }
 
@@ -125,7 +130,7 @@ public class MapUpdatePreparationTask implements MapRenderTask {
                     map.getId(), this.phaseDoneRegions, total
             );
         }
-        if (total > 0 && hasMoreWork) {
+        if (total > 0 && !completed) {
             return "preparing map '%s' update (%d/%d regions)".formatted(
                     map.getId(), this.phaseDoneRegions, total
             );
@@ -136,11 +141,12 @@ public class MapUpdatePreparationTask implements MapRenderTask {
     private Collection<RenderTask> createTasks(Collection<Vector2i> regions, boolean commitHiddenMasks) {
         boolean activityEnabled = map.getMapSettings().isActivityMaskEnabled();
         this.scanningActivityMask = activityEnabled;
+        this.progress = 0d;
         ActivityMaskScanner activityMask = map.getActivityMask((done, total) -> {
             this.phaseDoneRegions = done;
             this.phaseTotalRegions = total;
             if (total > 0) {
-                this.progress = Math.clamp((done / (double) total) * 0.92d, 0d, 0.92d);
+                this.progress = Math.clamp(done / (double) total, 0d, 1d);
             }
         });
         this.scanningActivityMask = false;
@@ -170,11 +176,10 @@ public class MapUpdatePreparationTask implements MapRenderTask {
         int totalRegions = sortedRegions.size();
         this.phaseTotalRegions = totalRegions;
         this.phaseDoneRegions = 0;
+        this.progress = 0d;
 
         ArrayList<WorldRegionUpdateTask> regionTasks = new ArrayList<>(totalRegions);
         int preExcludedRegions = 0;
-        double basePrepProgress = activityEnabled ? 0.92d : 0d;
-        double prepSpan = 1d - basePrepProgress;
 
         for (int rIdx = 0; rIdx < totalRegions; rIdx++) {
             Vector2i region = sortedRegions.get(rIdx);
@@ -232,7 +237,7 @@ public class MapUpdatePreparationTask implements MapRenderTask {
 
             if ((rIdx & 63) == 0 || rIdx + 1 == totalRegions) {
                 this.phaseDoneRegions = rIdx + 1;
-                this.progress = Math.clamp(basePrepProgress + prepSpan * ((rIdx + 1) / (double) totalRegions), 0d, 1d);
+                this.progress = Math.clamp((rIdx + 1) / (double) totalRegions, 0d, 1d);
             }
 
             if (!anyRegionWork) {
