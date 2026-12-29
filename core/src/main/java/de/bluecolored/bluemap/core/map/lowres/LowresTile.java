@@ -28,11 +28,13 @@ import com.flowpowered.math.vector.Vector2i;
 import de.bluecolored.bluemap.core.util.math.Color;
 import lombok.Getter;
 
+import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Arrays;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class LowresTile {
@@ -48,6 +50,20 @@ public class LowresTile {
     public LowresTile(Vector2i tileSize) {
         this.size = tileSize.add(1, 1); // add 1 for seamless edges
         this.texture = new BufferedImage(this.size.getX(), this.size.getY() * 2, BufferedImage.TYPE_INT_ARGB);
+        // Initialize bottom meta half to opaque black (alpha=255, height=0, blockLight=0)
+        // so lossless codecs with default exact=0 (e.g. libwebp) never corrupt void meta RGB.
+        int w = this.size.getX();
+        int h = this.size.getY();
+        if (this.texture.getRaster().getDataBuffer() instanceof DataBufferInt dbi) {
+            int half = w * h;
+            Arrays.fill(dbi.getData(), half, half * 2, 0xFF000000);
+        } else {
+            for (int y = h; y < h * 2; y++) {
+                for (int x = 0; x < w; x++) {
+                    this.texture.setRGB(x, y, 0xFF000000);
+                }
+            }
+        }
         this.modified = false; // technically true, but no need to save empty tiles
     }
 
@@ -57,15 +73,51 @@ public class LowresTile {
 
     public LowresTile(Vector2i tileSize, InputStream in, LowresFormat format) throws IOException {
         this.size = tileSize.add(1, 1); // add 1 for seamless edges
-        this.texture = format.read(in);
+        BufferedImage loaded = format.read(in);
         this.modified = false;
 
-        if (this.texture == null) {
+        if (loaded == null) {
             throw new IOException("No registered ImageReader is able to read the image-stream");
         }
 
-        if (this.texture.getWidth() != this.size.getX() || this.texture.getHeight() != this.size.getY() * 2) {
+        int w = this.size.getX();
+        int h = this.size.getY();
+        if (loaded.getWidth() != w || loaded.getHeight() != h * 2) {
             throw new IOException("Size of tile does not match");
+        }
+
+        if (loaded.getType() != BufferedImage.TYPE_INT_ARGB) {
+            BufferedImage argb = new BufferedImage(w, h * 2, BufferedImage.TYPE_INT_ARGB);
+            Graphics2D g = argb.createGraphics();
+            g.drawImage(loaded, 0, 0, null);
+            g.dispose();
+            this.texture = argb;
+        } else {
+            this.texture = loaded;
+        }
+
+        // Sanitize meta pixels corresponding to transparent/void color or alpha=0 meta pixels
+        // (repairs existing WebP tiles encoded with exact=0 during incremental reloads).
+        if (this.texture.getRaster().getDataBuffer() instanceof DataBufferInt dbi) {
+            int[] data = dbi.getData();
+            int half = w * h;
+            for (int i = 0; i < half; i++) {
+                int c = data[i];
+                int m = data[half + i];
+                if ((c >>> 24) == 0 || (m >>> 24) == 0) {
+                    data[half + i] = 0xFF000000;
+                }
+            }
+        } else {
+            for (int z = 0; z < h; z++) {
+                for (int x = 0; x < w; x++) {
+                    int c = this.texture.getRGB(x, z);
+                    int m = this.texture.getRGB(x, h + z);
+                    if ((c >>> 24) == 0 || (m >>> 24) == 0) {
+                        this.texture.setRGB(x, h + z, 0xFF000000);
+                    }
+                }
+            }
         }
     }
 

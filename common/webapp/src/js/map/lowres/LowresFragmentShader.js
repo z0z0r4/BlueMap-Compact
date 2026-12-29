@@ -88,17 +88,29 @@ void main() {
 	if (distance < 1000.0 && texture(hiresTileMap.map, ((vWorldPosition.xz - hiresTileMap.translate) / hiresTileMap.scale - hiresTileMap.pos) / hiresTileMap.size + 0.5).r > 0.75) discard;
 	
 	vec4 color = texture(textureImage, posToColorUV(vPosition.xz));
-	if (distance < 800.0 && color.a == 0.0) discard;
+	vec4 meta = texture(textureImage, posToMetaUV(vPosition.xz));
+	bool isVoid = (color.a == 0.0 || meta.a < 0.5);
+	if (distance < 800.0 && isVoid) discard;
 	
 	// blend out lowres if too close
 	if (lod > 1.0 && vDistance < 10.0 * lodScale * lod) discard;
 
-	vec4 meta = texture(textureImage, posToMetaUV(vPosition.xz));
+	if (isVoid) {
+		gl_FragColor = vec4(adjustColor(voidColor), 1.0);
+		${ShaderChunk.logdepthbuf_fragment}
+		return;
+	}
 	
 	float height = metaToHeight(meta);
 	
-	float heightX = metaToHeight(texture(textureImage, posToMetaUV(vPosition.xz + vec2(1.0, 0.0))));
-	float heightZ = metaToHeight(texture(textureImage, posToMetaUV(vPosition.xz + vec2(0.0, 1.0))));
+	vec2 posX = vPosition.xz + vec2(1.0, 0.0);
+	vec2 posZ = vPosition.xz + vec2(0.0, 1.0);
+	vec4 colorX = texture(textureImage, posToColorUV(posX));
+	vec4 metaX = texture(textureImage, posToMetaUV(posX));
+	float heightX = (colorX.a == 0.0 || metaX.a < 0.5) ? height : metaToHeight(metaX);
+	vec4 colorZ = texture(textureImage, posToColorUV(posZ));
+	vec4 metaZ = texture(textureImage, posToMetaUV(posZ));
+	float heightZ = (colorZ.a == 0.0 || metaZ.a < 0.5) ? height : metaToHeight(metaZ);
 	float heightDiff = ((height - heightX) + (height - heightZ)) / lodScale;
 	float shade = clamp(heightDiff * 0.06, -0.2, 0.04);
 	

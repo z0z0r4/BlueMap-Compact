@@ -46,15 +46,53 @@ float metaToHeight(vec4 meta) {
 	}
 }
 
+vec2 posToColorUV(vec2 pos) {
+	return vec2(pos.x / textureSize.x, min(pos.y, tileSize.y) / textureSize.y);
+}
+
 vec2 posToMetaUV(vec2 pos) {
 	return vec2(pos.x / textureSize.x, pos.y / textureSize.y + 0.5);
 }
 
+float sampleHeightIfValid(vec2 pos, inout bool found, float current) {
+	if (found) return current;
+	vec2 p = clamp(pos, vec2(0.0), tileSize);
+	vec4 c = texture(textureImage, posToColorUV(p));
+	vec4 m = texture(textureImage, posToMetaUV(p));
+	if (c.a > 0.0 && m.a >= 0.5) {
+		found = true;
+		return metaToHeight(m);
+	}
+	return current;
+}
+
 void main() {
 	vPosition = position;
-	
-	vec4 meta = texture(textureImage, posToMetaUV(position.xz));
-	vPosition.y = metaToHeight(meta) + 1.0 - position.x * 0.0001 - position.z * 0.0002; //including small offset-tilt to prevent z-fighting
+
+	vec2 clampedPos = clamp(position.xz, vec2(0.0), tileSize);
+	vec4 color = texture(textureImage, posToColorUV(clampedPos));
+	vec4 meta = texture(textureImage, posToMetaUV(clampedPos));
+
+	float h = 0.0;
+	if (color.a > 0.0 && meta.a >= 0.5) {
+		h = metaToHeight(meta);
+	} else {
+		bool found = false;
+		for (int ri = 0; ri < 4; ri++) {
+			if (found) break;
+			float r = (ri == 0) ? 4.0 : (ri == 1) ? 12.0 : (ri == 2) ? 24.0 : 36.0;
+			h = sampleHeightIfValid(position.xz + vec2( r,  0.0), found, h);
+			h = sampleHeightIfValid(position.xz + vec2(-r,  0.0), found, h);
+			h = sampleHeightIfValid(position.xz + vec2( 0.0,  r), found, h);
+			h = sampleHeightIfValid(position.xz + vec2( 0.0, -r), found, h);
+			h = sampleHeightIfValid(position.xz + vec2( r,  r), found, h);
+			h = sampleHeightIfValid(position.xz + vec2(-r,  r), found, h);
+			h = sampleHeightIfValid(position.xz + vec2( r, -r), found, h);
+			h = sampleHeightIfValid(position.xz + vec2(-r, -r), found, h);
+		}
+	}
+
+	vPosition.y = h + 1.0 - position.x * 0.0001 - position.z * 0.0002; //including small offset-tilt to prevent z-fighting
 	
 	vec4 worldPos = modelMatrix * vec4(vPosition, 1);
 	vec4 viewPos = viewMatrix * worldPos;
