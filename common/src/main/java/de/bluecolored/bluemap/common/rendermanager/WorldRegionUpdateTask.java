@@ -129,6 +129,7 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
         //  region.exists() cleanup for previously tracked regions on incremental updates!)
         if (activityMask != null && !wantFill
                 && force == TileUpdateStrategy.FORCE_NONE
+                && !map.isCellHiddenDelta(regionPos.getX(), regionPos.getY(), regionGrid)
                 && map.getMapRegionState().get(regionPos.getX(), regionPos.getY()) <= 0) {
             boolean anyRegionWork = false;
             for (int x = 0; x < tileSize.getX() && !anyRegionWork; x++) {
@@ -201,14 +202,22 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
                 TileState oldState = map.getMapTileState().get(tile.getX(), tile.getY()).getState();
                 boolean forced = force.test(oldState);
                 boolean chunksChanged = checkChunksHaveChanges(tile);
-                BoundsSituation bounds = checkTileBounds(tile);
+                boolean completelyHidden = map.getMapSettings().isTileCompletelyHidden(tile, tileGrid);
+                boolean hiddenChanged = map.isCellHiddenDelta(tile.getX(), tile.getY(), tileGrid);
+                boolean changed = forced || chunksChanged || hiddenChanged;
+                BoundsSituation bounds = completelyHidden ? BoundsSituation.OUTSIDE : checkTileBounds(tile);
 
                 int tileIndex = tileIndex(x, z);
                 oldTileStates[tileIndex] = oldState;
                 tileModes[tileIndex] = MODE_NORMAL;
-                tileActions[tileIndex] = oldState.findActionAndNextState(forced || chunksChanged, bounds);
+                tileActions[tileIndex] = oldState.findActionAndNextState(changed, bounds);
 
-                if (bounds != BoundsSituation.OUTSIDE) {
+                if (bounds == BoundsSituation.OUTSIDE) {
+                    if (tileActions[tileIndex].action() == NONE
+                            && (hiddenChanged || (wantFill && !completelyHidden && forced))) {
+                        tileActions[tileIndex] = new ActionAndNextState(DELETE, TileState.OUT_OF_BOUNDS);
+                    }
+                } else {
                     boolean maskAllowsHires = (activityMask == null || activityMask.isTileActive(tile.getX(), tile.getY(), tileGrid, chunkGrid));
                     boolean wasHires = (oldState == TileState.RENDERED || oldState == TileState.RENDERED_EDGE);
                     boolean wasLowresOnly = (oldState == TileState.LOW_INHABITED_TIME_LOWRES);
@@ -219,11 +228,11 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
                         TileState next = (bounds == BoundsSituation.INSIDE) ? TileState.RENDERED : TileState.RENDERED_EDGE;
                         tileActions[tileIndex] = new ActionAndNextState(RENDER, next);
                     } else if (!maskAllowsHires && wantFill) {
-                        if (wasHires && !chunksChanged && !forced) {
+                        if (wasHires && !changed) {
                             tileModes[tileIndex] = MODE_FAST_DOWNGRADE_KEEP_LOWRES;
                             tileWorkCount++;
                             continue;
-                        } else if (!wasLowresOnly || chunksChanged || forced) {
+                        } else if (!wasLowresOnly || changed) {
                             tileModes[tileIndex] = MODE_LOWRES_ONLY;
                             tileRenderCount++;
                             tileWorkCount++;
@@ -268,11 +277,12 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
                     int idx = tileIndex(x, z);
                     byte mode = tileModes[idx];
                     ActionAndNextState action = tileActions[idx];
+                    int tx = tileMin.getX() + x, tz = tileMin.getY() + z;
+                    boolean completelyHidden = map.getMapSettings().isTileCompletelyHidden(new Vector2i(tx, tz), tileGrid);
                     boolean needsChunks = (mode == MODE_LOWRES_ONLY)
                             || (mode == MODE_NORMAL && action != null && (action.action() == RENDER
-                            || (wantFill && action.action() == DELETE && action.state() == TileState.OUT_OF_BOUNDS)));
+                            || (wantFill && !completelyHidden && action.action() == DELETE && action.state() == TileState.OUT_OF_BOUNDS)));
                     if (!needsChunks) continue;
-                    int tx = tileMin.getX() + x, tz = tileMin.getY() + z;
                     int cMinX = Math.max(chunkMin.getX(), tileGrid.getCellMinX(tx, chunkGrid) - margin);
                     int cMaxX = Math.min(chunkMax.getX(), tileGrid.getCellMaxX(tx, chunkGrid) + margin);
                     int cMinZ = Math.max(chunkMin.getY(), tileGrid.getCellMinY(tz, chunkGrid) - margin);
@@ -423,10 +433,15 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
                     }
 
                     case DELETE -> {
-                        if (map.getMapSettings().isLowresFillMasked() && action.state() == TileState.OUT_OF_BOUNDS && hasGeneratedLightChunks(tile)) {
+                        boolean completelyHidden = map.getMapSettings().isTileCompletelyHidden(tile, tileGrid);
+                        boolean hiddenChanged = map.isCellHiddenDelta(tile.getX(), tile.getY(), tileGrid);
+                        if (!completelyHidden
+                                && map.getMapSettings().isLowresFillMasked()
+                                && action.state() == TileState.OUT_OF_BOUNDS
+                                && hasGeneratedLightChunks(tile)) {
                             map.getHiresModelManager().deleteHiresTile(tile);
                             map.renderLowresOnly(tile);
-                        } else if (hadRenderedData) {
+                        } else if (hadRenderedData || (oldState == TileState.OUT_OF_BOUNDS && hiddenChanged)) {
                             map.unrenderTile(tile);
                         } else {
                             map.getHiresModelManager().deleteHiresTile(tile);

@@ -26,8 +26,9 @@ public final class TopOnlyRenderSettings implements RenderSettings {
     @Override public boolean isCompactClientPipeline() { return delegate.isCompactClientPipeline(); }
     @Override public boolean isSaveHiresLayer() { return false; }
     @Override public boolean isRenderTopOnly() { return true; }
-    @Override public Mask getRenderMask() { return Mask.ALL; }
-    @Override public boolean isInsideRenderBoundaries(Vector2i tile, Grid tileGrid, boolean allowPartially) { return true; }
-    @Override public boolean isInsideRenderBoundaries(int x, int z) { return true; }
-    @Override public boolean isInsideRenderBoundaries(int x, int y, int z) { return true; }
+    @Override public Mask getHiddenMask() { return delegate.getHiddenMask(); }
+    @Override public Mask getRenderMask() {
+        Mask hidden = delegate.getHiddenMask();
+        return hidden == Mask.NONE ? Mask.ALL : hidden.inverted();
+    }
 }

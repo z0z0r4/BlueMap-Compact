@@ -34,16 +34,25 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class MapSaveTask implements MapRenderTask, SerializableRenderTask<MapSaveTask, MapSaveTask.Serialized> {
 
     @Getter private final BmMap map;
+    private final boolean commitHiddenMasks;
     private final AtomicBoolean saved;
 
     public MapSaveTask(BmMap map) {
+        this(map, false);
+    }
+
+    public MapSaveTask(BmMap map, boolean commitHiddenMasks) {
         this.map = map;
+        this.commitHiddenMasks = commitHiddenMasks;
         this.saved = new AtomicBoolean(false);
     }
 
     @Override
     public void doWork() {
         if (this.saved.compareAndSet(false, true)) {
+            if (commitHiddenMasks) {
+                map.commitHiddenMaskState();
+            }
             map.save();
         }
     }
@@ -74,21 +83,23 @@ public final class MapSaveTask implements MapRenderTask, SerializableRenderTask<
         if (task == null) return false;
         if (getClass() != task.getClass()) return false;
         MapSaveTask other = (MapSaveTask) task;
+        if (!this.commitHiddenMasks && other.commitHiddenMasks) return false;
         return map.getId().equals(other.map.getId());
     }
 
     @Override
     public Serialized serialize() {
-        return new Serialized(map);
+        return new Serialized(map, commitHiddenMasks);
     }
 
     @AllArgsConstructor
     public static class Serialized implements SerializableRenderTask.Serialized<MapSaveTask> {
 
         private BmMap map;
+        private boolean commitHiddenMasks;
 
         public MapSaveTask deserialize() {
-            return new MapSaveTask(map);
+            return new MapSaveTask(map, commitHiddenMasks);
         }
 
     }

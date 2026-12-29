@@ -41,7 +41,7 @@ public final class MapUpdateTask extends CombinedRenderTask implements MapRender
     public MapUpdateTask(BmMap map, Collection<Vector2i> regions, TileUpdateStrategy force) {
         this(map, Stream.concat(
                 regions.stream().<RenderTask>map(region -> new WorldRegionUpdateTask(map, region, force)),
-                Stream.of(new MapSaveTask(map))
+                Stream.of(new MapSaveTask(map, true))
         ).toList());
     }
 

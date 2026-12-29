@@ -148,6 +148,15 @@ public class FileMapStorage implements MapStorage {
         return regionStateStorage;
     }
 
+    @Override
+    public ItemStorage renderStateMeta(String name) {
+        return new FileItemStorage(
+                root.resolve(RENDER_STATE_PATH).resolve(MapStorage.escapeAssetName(name)),
+                Compression.GZIP,
+                atomic
+        );
+    }
+
     public Path getAssetPath(String name) {
         String[] parts = MapStorage.escapeAssetName(name)
                 .split("/");

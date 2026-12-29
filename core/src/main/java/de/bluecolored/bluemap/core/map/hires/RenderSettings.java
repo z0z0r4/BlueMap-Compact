@@ -27,6 +27,7 @@ package de.bluecolored.bluemap.core.map.hires;
 import com.flowpowered.math.vector.Vector2i;
 import de.bluecolored.bluemap.core.map.mask.Mask;
 import de.bluecolored.bluemap.core.util.Grid;
+import de.bluecolored.bluemap.core.util.Tristate;
 
 import java.util.function.Predicate;
 
@@ -79,6 +80,22 @@ public interface RenderSettings {
     }
 
     Mask getRenderMask();
+
+    /**
+     * Mask of areas that must never be rendered in either 3D hires or 2D lowres (even with {@code lowres-fill-masked}).
+     */
+    default Mask getHiddenMask() {
+        return Mask.NONE;
+    }
+
+    default boolean isTileCompletelyHidden(Vector2i cell, Grid grid) {
+        Mask hidden = getHiddenMask();
+        if (hidden == Mask.NONE) return false;
+        return hidden.test(
+                grid.getCellMinX(cell.getX()), Integer.MIN_VALUE, grid.getCellMinY(cell.getY()),
+                grid.getCellMaxX(cell.getX()), Integer.MAX_VALUE, grid.getCellMaxY(cell.getY())
+        ) == Tristate.TRUE;
+    }
 
     default boolean isInsideRenderBoundaries(int x, int z) {
         return getRenderMask().test(x, Integer.MIN_VALUE, z, x, Integer.MAX_VALUE, z).getOr(true);

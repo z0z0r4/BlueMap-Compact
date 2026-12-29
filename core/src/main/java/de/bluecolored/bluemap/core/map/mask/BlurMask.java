@@ -25,8 +25,10 @@
 package de.bluecolored.bluemap.core.map.mask;
 
 import de.bluecolored.bluemap.core.util.Tristate;
+import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 
+@Getter
 @RequiredArgsConstructor
 public class BlurMask implements Mask {
 

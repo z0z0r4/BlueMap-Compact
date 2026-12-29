@@ -78,10 +78,18 @@ public class MapUpdatePreparationTask implements MapRenderTask {
         if (cancelled) return;
 
         // do work
+        boolean fullMapScope = (center == null || radius == null || radius < 0);
         Collection<Vector2i> regions = findRegions();
-        if (regions.isEmpty()) return;
+        if (regions == null) return;
+        if (regions.isEmpty()) {
+            if (fullMapScope && map.hasHiddenDelta()) {
+                map.commitHiddenMaskState();
+                map.save();
+            }
+            return;
+        }
 
-        Collection<RenderTask> tasks = createTasks(regions);
+        Collection<RenderTask> tasks = createTasks(regions, fullMapScope);
         MapUpdateTask mapUpdateTask = new MapUpdateTask(map, tasks);
 
         if (cancelled) return;
@@ -105,7 +113,7 @@ public class MapUpdatePreparationTask implements MapRenderTask {
         return "preparing map '%s' update".formatted(map.getId());
     }
 
-    private Collection<RenderTask> createTasks(Collection<Vector2i> regions) {
+    private Collection<RenderTask> createTasks(Collection<Vector2i> regions, boolean commitHiddenMasks) {
         ActivityMaskScanner activityMask = map.getActivityMask();
         boolean wantFill = map.getMapSettings().isLowresFillMasked();
         boolean canPreExcludeInactive = (activityMask != null && !wantFill && force == TileUpdateStrategy.FORCE_NONE);
@@ -131,15 +139,20 @@ public class MapUpdatePreparationTask implements MapRenderTask {
                     boolean wasLowresOnly = (oldState == TileState.LOW_INHABITED_TIME_LOWRES);
                     boolean hadData = wasHires || wasLowresOnly;
                     boolean forced = force.test(oldState);
-                    boolean inside = map.getMapSettings().isInsideRenderBoundaries(tile, tileGrid, true);
+                    boolean completelyHidden = map.getMapSettings().isTileCompletelyHidden(tile, tileGrid);
+                    boolean hiddenChanged = map.isCellHiddenDelta(tx, tz, tileGrid);
+                    boolean inside = !completelyHidden && map.getMapSettings().isInsideRenderBoundaries(tile, tileGrid, true);
 
                     if (!inside) {
-                        if (hadData) {
+                        if (hadData || (oldState == TileState.OUT_OF_BOUNDS && hiddenChanged)) {
                             anyRegionWork = true;
-                            regionWork += 0.01d;
-                        } else if (wantFill && forced) {
+                            regionWork += (!completelyHidden && wantFill) ? 0.22d : 0.01d;
+                        } else if (!completelyHidden && wantFill && (forced || hiddenChanged)) {
                             anyRegionWork = true;
                             regionWork += 0.22d;
+                        } else if (hiddenChanged) {
+                            anyRegionWork = true;
+                            regionWork += 0.01d;
                         }
                         continue;
                     }
@@ -147,17 +160,17 @@ public class MapUpdatePreparationTask implements MapRenderTask {
                     boolean maskAllowsHires = (activityMask == null || activityMask.isTileActive(tx, tz, tileGrid, chunkGrid));
                     if (maskAllowsHires) {
                         anyRegionWork = true;
-                        regionWork += (wasHires && !forced) ? 0.02d : 1.0d;
+                        regionWork += (wasHires && !forced && !hiddenChanged) ? 0.02d : 1.0d;
                     } else if (wantFill) {
                         anyRegionWork = true;
-                        if (wasHires && !forced) {
+                        if (wasHires && !forced && !hiddenChanged) {
                             regionWork += 0.01d;
-                        } else if (!wasLowresOnly || forced) {
+                        } else if (!wasLowresOnly || forced || hiddenChanged) {
                             regionWork += 0.22d;
                         } else {
                             regionWork += 0.005d;
                         }
-                    } else if (hadData) {
+                    } else if (hadData || hiddenChanged) {
                         anyRegionWork = true;
                         regionWork += 0.01d;
                     }
@@ -200,12 +213,12 @@ public class MapUpdatePreparationTask implements MapRenderTask {
         ArrayList<RenderTask> tasks = new ArrayList<>(regionTasks.size() + 2);
         tasks.add(new MapSaveTask(map));
         tasks.addAll(regionTasks);
-        tasks.add(new MapSaveTask(map));
+        tasks.add(new MapSaveTask(map, commitHiddenMasks));
 
         return tasks;
     }
 
-    private Collection<Vector2i> findRegions() {
+    private @Nullable Collection<Vector2i> findRegions() {
         World world = map.getWorld();
         Grid regionGrid = world.getRegionGrid();
 
@@ -237,16 +250,20 @@ public class MapUpdatePreparationTask implements MapRenderTask {
         if (!anyRegionFound.get()) {
             Logger.global.logWarning("No regions found in world '%s', update-task for map '%s' will not be created."
                     .formatted(map.getWorld().getId(), map.getId()));
-            return Collections.emptyList();
+            return null;
         }
 
         // also add regions that have a "lastUpdateTime" timestamp in the map-state data
-        // (they might have been rendered before but deleted now)
-        if (map.getMapSettings().isCheckForRemovedRegions()) {
+        // (they might have been rendered before but deleted or hidden now)
+        if (map.getMapSettings().isCheckForRemovedRegions() || map.hasHiddenDelta()) {
+            boolean checkAllRemoved = map.getMapSettings().isCheckForRemovedRegions();
             try {
                 map.getMapRegionState().forEach((x, z, _) -> {
                     Vector2i region = new Vector2i(x, z);
-                    if (regionRadiusFilter.test(region)) regions.add(region);
+                    if (regionRadiusFilter.test(region)
+                            && (checkAllRemoved || map.isCellHiddenDelta(x, z, regionGrid))) {
+                        regions.add(region);
+                    }
                 });
             } catch (IOException ex) {
                 Logger.global.logError("Failed to iterate over map region-state", ex);

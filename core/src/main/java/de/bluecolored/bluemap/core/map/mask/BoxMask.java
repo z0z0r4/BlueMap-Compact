@@ -26,8 +26,10 @@ package de.bluecolored.bluemap.core.map.mask;
 
 import com.flowpowered.math.vector.Vector3i;
 import de.bluecolored.bluemap.core.util.Tristate;
+import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 
+@Getter
 @RequiredArgsConstructor
 public class BoxMask implements Mask {
 

@@ -34,14 +34,18 @@ import de.bluecolored.bluemap.core.BlueMap;
 import de.bluecolored.bluemap.core.logger.Logger;
 import de.bluecolored.bluemap.core.map.hires.HiresModelManager;
 import de.bluecolored.bluemap.core.map.lowres.LowresTileManager;
+import de.bluecolored.bluemap.core.map.mask.HiddenMaskIO;
+import de.bluecolored.bluemap.core.map.mask.Mask;
 import de.bluecolored.bluemap.core.map.renderstate.MapChunkState;
 import de.bluecolored.bluemap.core.map.renderstate.MapRegionState;
 import de.bluecolored.bluemap.core.map.renderstate.MapTileState;
 import de.bluecolored.bluemap.core.resources.adapter.ResourcesGson;
 import de.bluecolored.bluemap.core.resources.pack.resourcepack.ResourcePack;
+import de.bluecolored.bluemap.core.storage.ItemStorage;
 import de.bluecolored.bluemap.core.storage.MapStorage;
 import de.bluecolored.bluemap.core.storage.compression.CompressedInputStream;
 import de.bluecolored.bluemap.core.util.Grid;
+import de.bluecolored.bluemap.core.util.Tristate;
 import de.bluecolored.bluemap.core.world.World;
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -50,6 +54,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.Writer;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -61,6 +66,7 @@ import java.util.function.Predicate;
 public class BmMap {
 
     private static final long SAVE_DEBOUNCE_MILLIS = 15_000;
+    private static final String HIDDEN_MASKS_STATE_FILE = "hidden-masks.dat";
 
     private static final Gson GSON = ResourcesGson.addAdapter(new GsonBuilder())
             .setFieldNamingPolicy(FieldNamingPolicy.IDENTITY)
@@ -85,6 +91,7 @@ public class BmMap {
     @Getter(AccessLevel.NONE) private final int renderThreadCount;
     @Getter(AccessLevel.NONE) private volatile @Nullable ActivityMaskScanner activityMask;
     @Getter(AccessLevel.NONE) private volatile boolean activityMaskInitialized;
+    @Getter(AccessLevel.NONE) private volatile Mask deltaHiddenMask;
 
     private final ConcurrentHashMap<String, MarkerSet> markerSets;
 
@@ -131,6 +138,10 @@ public class BmMap {
         this.renderThreadCount = Math.max(1, renderThreadCount);
         this.activityMask = null;
         this.activityMaskInitialized = false;
+        this.deltaHiddenMask = HiddenMaskIO.computeDeltaMask(loadHiddenMaskState(), settings.getHiddenMask());
+        if (this.deltaHiddenMask != Mask.NONE) {
+            Logger.global.logInfo("Detected hidden-masks change for map '" + id + "', scheduling incremental update for affected tiles.");
+        }
 
         this.lowresTileManager = new LowresTileManager(
                 storage,
@@ -149,6 +160,54 @@ public class BmMap {
 
         saveMapSettings();
         savePlayerState();
+    }
+
+    public boolean hasHiddenDelta() {
+        return deltaHiddenMask != Mask.NONE;
+    }
+
+    public boolean isCellHiddenDelta(int cellX, int cellZ, Grid grid) {
+        Mask delta = this.deltaHiddenMask;
+        if (delta == Mask.NONE) return false;
+        int minX = grid.getCellMinX(cellX);
+        int maxX = grid.getCellMaxX(cellX);
+        int minZ = grid.getCellMinY(cellZ);
+        int maxZ = grid.getCellMaxY(cellZ);
+        if (minX > Integer.MIN_VALUE) minX--;
+        if (maxX < Integer.MAX_VALUE) maxX++;
+        if (minZ > Integer.MIN_VALUE) minZ--;
+        if (maxZ < Integer.MAX_VALUE) maxZ++;
+        return delta.test(minX, Integer.MIN_VALUE, minZ, maxX, Integer.MAX_VALUE, maxZ) != Tristate.FALSE;
+    }
+
+    public synchronized void commitHiddenMaskState() {
+        ItemStorage meta = storage.renderStateMeta(HIDDEN_MASKS_STATE_FILE);
+        if (meta != null) {
+            try {
+                meta.write((OutputStream out) -> HiddenMaskIO.write(mapSettings.getHiddenMask(), out));
+            } catch (Exception ex) {
+                Logger.global.logError("Failed to save hidden-masks state for map '" + getId() + "'!", ex);
+                return;
+            }
+        }
+        this.deltaHiddenMask = Mask.NONE;
+    }
+
+    private Mask loadHiddenMaskState() {
+        ItemStorage meta = storage.renderStateMeta(HIDDEN_MASKS_STATE_FILE);
+        if (meta == null) return Mask.NONE;
+        try {
+            if (!meta.exists()) return Mask.NONE;
+            try (CompressedInputStream compressedIn = meta.read()) {
+                if (compressedIn == null) return Mask.NONE;
+                try (InputStream in = compressedIn.decompress()) {
+                    return HiddenMaskIO.read(in);
+                }
+            }
+        } catch (Exception ex) {
+            Logger.global.logWarning("Failed to read hidden-masks state for map '" + getId() + "', treating previous hidden-masks as empty: " + ex);
+            return Mask.NONE;
+        }
     }
 
     public @Nullable ActivityMaskScanner getActivityMask() {

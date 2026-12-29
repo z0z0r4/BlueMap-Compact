@@ -28,6 +28,7 @@ import de.bluecolored.bluemap.core.util.Tristate;
 import lombok.RequiredArgsConstructor;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 @RequiredArgsConstructor
@@ -39,6 +40,14 @@ public class CombinedMask implements Mask {
         if (!value && layers.isEmpty())
             layers.add(new MaskLayer(ALL, true));
         layers.add(new MaskLayer(mask, value));
+    }
+
+    public void addLayerRaw(Mask mask, boolean value) {
+        layers.add(new MaskLayer(mask, value));
+    }
+
+    public List<MaskLayer> getLayers() {
+        return Collections.unmodifiableList(layers);
     }
 
     @Override
@@ -90,6 +99,6 @@ public class CombinedMask implements Mask {
         return layers.size();
     }
 
-    private record MaskLayer(Mask mask, boolean value) {}
+    public record MaskLayer(Mask mask, boolean value) {}
 
 }

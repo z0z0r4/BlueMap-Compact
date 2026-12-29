@@ -26,12 +26,26 @@ package de.bluecolored.bluemap.core.map.mask;
 
 import com.flowpowered.math.vector.Vector2d;
 import de.bluecolored.bluemap.core.util.Tristate;
+import lombok.Getter;
 
+@Getter
 public class EllipseMask implements Mask {
 
     private final Vector2d center;
     private final double radiusSquaredX, radiusSquaredZ;
     private final int minY, maxY;
+
+    private EllipseMask(Vector2d center, double radiusSquaredX, double radiusSquaredZ, int minY, int maxY, boolean rawSquared) {
+        this.center = center;
+        this.radiusSquaredX = radiusSquaredX;
+        this.radiusSquaredZ = radiusSquaredZ;
+        this.minY = minY;
+        this.maxY = maxY;
+    }
+
+    public static EllipseMask fromRadiiSquared(Vector2d center, double radiusSquaredX, double radiusSquaredZ, int minY, int maxY) {
+        return new EllipseMask(center, radiusSquaredX, radiusSquaredZ, minY, maxY, true);
+    }
 
     public EllipseMask(Vector2d center, double radius, int minY, int maxY) {
         this.center = center;

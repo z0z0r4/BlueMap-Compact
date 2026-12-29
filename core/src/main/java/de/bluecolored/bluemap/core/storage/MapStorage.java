@@ -26,6 +26,7 @@ package de.bluecolored.bluemap.core.storage;
 
 import de.bluecolored.bluemap.core.map.hires.HiresFormat;
 import de.bluecolored.bluemap.core.map.lowres.LowresFormat;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
 import java.util.function.DoublePredicate;
@@ -70,6 +71,13 @@ public interface MapStorage {
      * Returns a {@link GridStorage} for the region-state (meta-) data of this map
      */
     GridStorage regionState();
+
+    /**
+     * Returns an internal (non-web-exposed) {@link ItemStorage} inside the map's render-state directory.
+     */
+    default @Nullable ItemStorage renderStateMeta(String name) {
+        return null;
+    }
 
     /**
      * Returns a {@link ItemStorage} for a map asset with the given name

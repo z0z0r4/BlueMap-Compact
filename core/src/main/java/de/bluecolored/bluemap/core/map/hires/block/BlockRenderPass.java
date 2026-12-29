@@ -85,16 +85,22 @@ public class BlockRenderPass implements RenderPass {
             int cxMax = Math.min(maxX, cBlockMinX + 15);
             for (int chunkZ = minChunkZ; chunkZ <= maxChunkZ; chunkZ++) {
                 int cBlockMinZ = chunkZ << 4;
+                int czMin = Math.max(minZ, cBlockMinZ);
+                int czMax = Math.min(maxZ, cBlockMinZ + 15);
                 Tristate chunkBounds = effectiveMask.test(
                         cBlockMinX, Integer.MIN_VALUE, cBlockMinZ,
                         cBlockMinX + 15, Integer.MAX_VALUE, cBlockMinZ + 15
                 );
                 if (chunkBounds == Tristate.FALSE) {
+                    columnColor.set(0, 0, 0, 0, true);
+                    for (x = cxMin; x <= cxMax; x++) {
+                        for (z = czMin; z <= czMax; z++) {
+                            tileMetaConsumer.set(x, z, columnColor, 0, 0);
+                        }
+                    }
                     continue;
                 }
                 boolean chunkAllInside = (chunkBounds == Tristate.TRUE);
-                int czMin = Math.max(minZ, cBlockMinZ);
-                int czMax = Math.min(maxZ, cBlockMinZ + 15);
                 Chunk chunk = world.getChunk(chunkX, chunkZ);
                 boolean hasOceanFloor = chunk.hasOceanFloorHeights();
 

@@ -34,6 +34,7 @@ import de.bluecolored.bluemap.api.gson.MarkerGson;
 import de.bluecolored.bluemap.api.markers.MarkerSet;
 import de.bluecolored.bluemap.core.map.MapSettings;
 import de.bluecolored.bluemap.core.map.mask.CombinedMask;
+import de.bluecolored.bluemap.core.map.mask.Mask;
 import de.bluecolored.bluemap.core.util.Key;
 import de.bluecolored.bluemap.core.world.WorldLoaderType;
 import lombok.AccessLevel;
@@ -75,7 +76,14 @@ public class MapConfig implements MapSettings {
     private int caveDetectionOceanFloor = 10000;
     private boolean caveDetectionUsesBlockLight = false;
 
+    @Getter(AccessLevel.NONE)
     private CombinedMask renderMask = new CombinedMask();
+
+    @Getter(AccessLevel.NONE)
+    private CombinedMask hiddenMasks = new CombinedMask();
+
+    @Getter(AccessLevel.NONE)
+    private transient @Nullable Mask effectiveRenderMask = null;
 
     private long minInhabitedTime = 0;
     private int minInhabitedTimeRadius = 0;
@@ -107,6 +115,23 @@ public class MapConfig implements MapSettings {
     private int lowresTileSize = 500;
     private int lodCount = 3;
     private int lodFactor = 5;
+
+    @Override
+    public Mask getHiddenMask() {
+        return (hiddenMasks == null || hiddenMasks.size() == 0) ? Mask.NONE : hiddenMasks;
+    }
+
+    @Override
+    public Mask getRenderMask() {
+        Mask hidden = getHiddenMask();
+        if (hidden == Mask.NONE) return renderMask;
+        Mask cached = effectiveRenderMask;
+        if (cached == null) {
+            cached = Mask.andNot(renderMask, hidden);
+            effectiveRenderMask = cached;
+        }
+        return cached;
+    }
 
     /**
      * parse marker-config by converting it first from hocon to json and then loading it with MarkerGson
