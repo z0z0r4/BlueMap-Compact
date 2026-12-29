@@ -65,7 +65,7 @@ public class BlendedBlockColorCalculator implements BlockColorCalculator {
                 && blendMinZ >= -2 && blendMaxZ <= 2
                 && block.isUniformBiomeNeighborhood()) {
             delegate.getBlockColor(block, blockState, target);
-            return target.flatten();
+            return target.premultiplied().flatten();
         }
 
         target.set(0, 0, 0, 0, true);
