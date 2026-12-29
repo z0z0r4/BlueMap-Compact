@@ -33,6 +33,8 @@ public class CombinedRenderTask implements RenderTask {
 
     private final String description;
     private final List<RenderTask> tasks;
+    private final double[] prefixWeights;
+    private final double totalWeight;
     private int currentTaskIndex;
 
     public CombinedRenderTask(String description, Collection<RenderTask> tasks) {
@@ -43,6 +45,12 @@ public class CombinedRenderTask implements RenderTask {
         this.description = description;
         this.tasks = Collections.unmodifiableList(new ArrayList<>(tasks));
         this.currentTaskIndex = currentTaskIndex;
+        this.prefixWeights = new double[this.tasks.size() + 1];
+        for (int i = 0; i < this.tasks.size(); i++) {
+            double w = Math.max(0d, this.tasks.get(i).estimateWorkWeight());
+            this.prefixWeights[i + 1] = this.prefixWeights[i] + w;
+        }
+        this.totalWeight = this.prefixWeights[this.tasks.size()];
     }
 
     @Override
@@ -50,12 +58,11 @@ public class CombinedRenderTask implements RenderTask {
         RenderTask task;
 
         synchronized (this) {
-            if (!hasMoreWork()) return;
-            task = this.tasks.get(this.currentTaskIndex);
-
-            if (!task.hasMoreWork()){
+            while (true) {
+                if (!hasMoreWork()) return;
+                task = this.tasks.get(this.currentTaskIndex);
+                if (task.hasMoreWork()) break;
                 this.currentTaskIndex++;
-                return;
             }
         }
 
@@ -68,14 +75,24 @@ public class CombinedRenderTask implements RenderTask {
     }
 
     @Override
+    public double estimateWorkWeight() {
+        return this.totalWeight;
+    }
+
+    @Override
     public double estimateProgress() {
         int currentTask = this.currentTaskIndex;
-        if (currentTask >= this.tasks.size()) return 1;
+        int size = this.tasks.size();
+        if (currentTask >= size) return 1d;
 
-        double total = currentTask;
-        total += this.tasks.get(currentTask).estimateProgress();
+        double subProgress = Math.clamp(this.tasks.get(currentTask).estimateProgress(), 0d, 1d);
+        if (this.totalWeight <= 0d) {
+            return (currentTask + subProgress) / Math.max(1, size);
+        }
 
-        return total / tasks.size();
+        double taskWeight = this.prefixWeights[currentTask + 1] - this.prefixWeights[currentTask];
+        double done = this.prefixWeights[currentTask] + subProgress * taskWeight;
+        return Math.clamp(done / this.totalWeight, 0d, 1d);
     }
 
     @Override

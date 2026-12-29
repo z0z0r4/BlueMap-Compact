@@ -54,6 +54,11 @@ public final class MapSaveTask implements MapRenderTask, SerializableRenderTask<
     }
 
     @Override
+    public double estimateWorkWeight() {
+        return 0d;
+    }
+
+    @Override
     public void cancel() {
         this.saved.set(true);
     }

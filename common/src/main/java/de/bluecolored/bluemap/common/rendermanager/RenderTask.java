@@ -44,6 +44,13 @@ public interface RenderTask {
     }
 
     /**
+     * Relative estimated work weight of this task inside a {@link CombinedRenderTask}.
+     */
+    default double estimateWorkWeight() {
+        return 1d;
+    }
+
+    /**
      * Requests to cancel this task. The task then self-decides what to do with this request.
      */
     void cancel();

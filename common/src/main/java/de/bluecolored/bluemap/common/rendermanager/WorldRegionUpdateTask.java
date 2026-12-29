@@ -54,6 +54,7 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
     @Getter private final BmMap map;
     @Getter private final Vector2i regionPos;
     @Getter private final TileUpdateStrategy force;
+    private final double workWeight;
 
     private Grid regionGrid, chunkGrid, tileGrid;
     private Vector2i chunkMin, chunkMax, chunksSize;
@@ -62,7 +63,10 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
     private int[] chunkHashes;
     private ActionAndNextState[] tileActions;
     private TileState[] oldTileStates;
-    private byte[] tileModes; // 0=normal, 1=renderLowresOnly, 2=fastDowngradeKeepLowres, 3=fastDowngradeVoid
+    private byte[] tileModes; // 0=normal, 1=renderLowresOnly, 2=fastDowngradeKeepLowres, 3=fastDowngradeVoid, 4=fastSkipVoid
+    private double[] tileWeights;
+    private double regionTotalWork;
+    private double regionCompletedWork;
 
     private static final byte MODE_NORMAL = 0;
     private static final byte MODE_LOWRES_ONLY = 1;
@@ -86,9 +90,14 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
     }
 
     public WorldRegionUpdateTask(BmMap map, Vector2i regionPos, TileUpdateStrategy force) {
+        this(map, regionPos, force, 1d);
+    }
+
+    public WorldRegionUpdateTask(BmMap map, Vector2i regionPos, TileUpdateStrategy force, double workWeight) {
         this.map = map;
         this.regionPos = regionPos;
         this.force = force;
+        this.workWeight = Math.max(0d, workWeight);
 
         this.nextTileX = 0;
         this.nextTileZ = 0;
@@ -288,7 +297,31 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
         if (tileWorkCount == 0) {
             completed = true;
             complete();
+            return;
         }
+
+        tileWeights = new double[tileMaxCount];
+        double totalW = 0d;
+        for (int i = 0; i < tileMaxCount; i++) {
+            byte m = tileModes[i];
+            ActionAndNextState a = tileActions[i];
+            double w = 0d;
+            if (m == MODE_LOWRES_ONLY) {
+                w = 0.22d;
+            } else if (m == MODE_FAST_DOWNGRADE_KEEP_LOWRES || m == MODE_FAST_DOWNGRADE_VOID) {
+                w = 0.01d;
+            } else if (m == MODE_NORMAL && a != null) {
+                if (a.action() == RENDER) {
+                    w = 1.0d;
+                } else if (a.action() == DELETE) {
+                    w = wantFill ? 0.22d : 0.01d;
+                }
+            }
+            tileWeights[i] = w;
+            totalW += w;
+        }
+        regionTotalWork = totalW;
+        regionCompletedWork = 0d;
 
     }
 
@@ -324,6 +357,12 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
         processTile(tileX, tileZ);
 
         synchronized (this) {
+            if (tileWeights != null) {
+                int idx = tileIndex(tileX, tileZ);
+                if (idx >= 0 && idx < tileWeights.length) {
+                    regionCompletedWork += tileWeights[idx];
+                }
+            }
             this.atWork--;
 
             if (atWork <= 0 && completed && !cancelled) {
@@ -436,6 +475,9 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
 
         // clear tile-actions
         tileActions = null;
+        oldTileStates = null;
+        tileModes = null;
+        tileWeights = null;
 
         // request a (debounced) map save
         map.saveDebounced();
@@ -448,10 +490,17 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
     }
 
     @Override
+    public double estimateWorkWeight() {
+        return workWeight;
+    }
+
+    @Override
     @DebugDump
-    public double estimateProgress() {
-        if (tileSize == null) return 0;
-        return Math.min((double) (nextTileZ * tileSize.getX() + nextTileX) / (tileSize.getX() * tileSize.getY()), 1);
+    public synchronized double estimateProgress() {
+        if (completed) return 1d;
+        if (tileSize == null || tileWeights == null) return 0d;
+        if (regionTotalWork <= 0d) return 1d;
+        return Math.clamp(regionCompletedWork / regionTotalWork, 0d, 1d);
     }
 
     @Override
@@ -629,7 +678,7 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
 
     @Override
     public Serialized serialize() {
-        return new Serialized(map, regionPos, force);
+        return new Serialized(map, regionPos, force, workWeight);
     }
 
     @AllArgsConstructor
@@ -638,9 +687,10 @@ public final class WorldRegionUpdateTask implements MapRenderTask, SerializableR
         private BmMap map;
         private Vector2i regionPos;
         private TileUpdateStrategy force;
+        private double workWeight;
 
         public WorldRegionUpdateTask deserialize() {
-            return new WorldRegionUpdateTask(map, regionPos, force);
+            return new WorldRegionUpdateTask(map, regionPos, force, workWeight <= 0d ? 1d : workWeight);
         }
 
     }

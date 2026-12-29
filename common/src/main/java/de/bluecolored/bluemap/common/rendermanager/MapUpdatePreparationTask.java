@@ -26,7 +26,10 @@ package de.bluecolored.bluemap.common.rendermanager;
 
 import com.flowpowered.math.vector.Vector2i;
 import de.bluecolored.bluemap.core.logger.Logger;
+import de.bluecolored.bluemap.core.map.ActivityMaskScanner;
 import de.bluecolored.bluemap.core.map.BmMap;
+import de.bluecolored.bluemap.core.map.renderstate.TileInfoRegion;
+import de.bluecolored.bluemap.core.map.renderstate.TileState;
 import de.bluecolored.bluemap.core.util.Grid;
 import de.bluecolored.bluemap.core.world.World;
 import lombok.Builder;
@@ -103,8 +106,93 @@ public class MapUpdatePreparationTask implements MapRenderTask {
     }
 
     private Collection<RenderTask> createTasks(Collection<Vector2i> regions) {
+        ActivityMaskScanner activityMask = map.getActivityMask();
+        boolean wantFill = map.getMapSettings().isLowresFillMasked();
+        boolean canPreExcludeInactive = (activityMask != null && !wantFill && force == TileUpdateStrategy.FORCE_NONE);
+        Grid regionGrid = map.getWorld().getRegionGrid();
+        Grid chunkGrid = map.getWorld().getChunkGrid();
+        Grid tileGrid = map.getHiresModelManager().getTileGrid();
+        int nowSec = (int) (System.currentTimeMillis() / 1000);
+
         ArrayList<WorldRegionUpdateTask> regionTasks = new ArrayList<>(regions.size());
-        regions.forEach(region -> regionTasks.add(new WorldRegionUpdateTask(map, region, force)));
+        int preExcludedRegions = 0;
+
+        for (Vector2i region : regions) {
+            Vector2i tileMin = regionGrid.getCellMin(region, tileGrid);
+            Vector2i tileMax = regionGrid.getCellMax(region, tileGrid);
+            boolean anyRegionWork = !canPreExcludeInactive;
+            double regionWork = 0d;
+
+            for (int tx = tileMin.getX(); tx <= tileMax.getX(); tx++) {
+                for (int tz = tileMin.getY(); tz <= tileMax.getY(); tz++) {
+                    Vector2i tile = new Vector2i(tx, tz);
+                    TileState oldState = map.getMapTileState().get(tx, tz).getState();
+                    boolean wasHires = (oldState == TileState.RENDERED || oldState == TileState.RENDERED_EDGE);
+                    boolean wasLowresOnly = (oldState == TileState.LOW_INHABITED_TIME_LOWRES);
+                    boolean hadData = wasHires || wasLowresOnly;
+                    boolean forced = force.test(oldState);
+                    boolean inside = map.getMapSettings().isInsideRenderBoundaries(tile, tileGrid, true);
+
+                    if (!inside) {
+                        if (hadData) {
+                            anyRegionWork = true;
+                            regionWork += 0.01d;
+                        } else if (wantFill && forced) {
+                            anyRegionWork = true;
+                            regionWork += 0.22d;
+                        }
+                        continue;
+                    }
+
+                    boolean maskAllowsHires = (activityMask == null || activityMask.isTileActive(tx, tz, tileGrid, chunkGrid));
+                    if (maskAllowsHires) {
+                        anyRegionWork = true;
+                        regionWork += (wasHires && !forced) ? 0.02d : 1.0d;
+                    } else if (wantFill) {
+                        anyRegionWork = true;
+                        if (wasHires && !forced) {
+                            regionWork += 0.01d;
+                        } else if (!wasLowresOnly || forced) {
+                            regionWork += 0.22d;
+                        } else {
+                            regionWork += 0.005d;
+                        }
+                    } else if (hadData) {
+                        anyRegionWork = true;
+                        regionWork += 0.01d;
+                    }
+                }
+            }
+
+            if (!anyRegionWork) {
+                preExcludedRegions++;
+                if (map.getMapRegionState().get(region.getX(), region.getY()) <= 0) {
+                    for (int tx = tileMin.getX(); tx <= tileMax.getX(); tx++) {
+                        for (int tz = tileMin.getY(); tz <= tileMax.getY(); tz++) {
+                            Vector2i tile = new Vector2i(tx, tz);
+                            TileState oldState = map.getMapTileState().get(tx, tz).getState();
+                            boolean inside = map.getMapSettings().isInsideRenderBoundaries(tile, tileGrid, true);
+                            TileState target = inside ? TileState.LOW_INHABITED_TIME : TileState.OUT_OF_BOUNDS;
+                            if (oldState != target) {
+                                map.getMapTileState().set(tx, tz, new TileInfoRegion.TileInfo(nowSec, target));
+                            }
+                        }
+                    }
+                    map.getMapRegionState().set(region.getX(), region.getY(), nowSec);
+                } else if (map.getMapSettings().isCheckForRemovedRegions()
+                        && !map.getWorld().getRegion(region.getX(), region.getY()).exists()) {
+                    map.getMapRegionState().delete(region.getX(), region.getY());
+                }
+                continue;
+            }
+
+            regionTasks.add(new WorldRegionUpdateTask(map, region, force, Math.max(0.005d, regionWork)));
+        }
+
+        if (preExcludedRegions > 0) {
+            Logger.global.logInfo("Prepared map '%s': %d regions scheduled (%d inactive regions pre-excluded)"
+                    .formatted(map.getId(), regionTasks.size(), preExcludedRegions));
+        }
 
         regionTasks.sort(WorldRegionUpdateTask.regionLastUpdatedComparator(WorldRegionUpdateTask.defaultComparator(Vector2i.ZERO)));
 

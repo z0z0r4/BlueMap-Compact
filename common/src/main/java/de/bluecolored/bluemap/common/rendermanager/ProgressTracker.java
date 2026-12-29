@@ -30,10 +30,11 @@ import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.DoubleSupplier;
-import java.util.stream.Collectors;
 
 public class ProgressTracker {
     private static final AtomicInteger ID = new AtomicInteger(0);
+
+    private record Sample(long deltaTime, double deltaProgress) {}
 
     private final Timer timer;
     private DoubleSupplier progressSupplier;
@@ -42,13 +43,13 @@ public class ProgressTracker {
     private long lastTime;
     private double lastProgress;
 
-    private final Deque<Long> timesPerProgress;
+    private final Deque<Sample> samples;
 
     public ProgressTracker(long updateIntervall, int averagingCount) {
         this.timer = new Timer("BlueMap-ProgressTracker-Timer-" + ID.getAndIncrement(), true);
         this.progressSupplier = () -> 0d;
         this.averagingCount = averagingCount;
-        this.timesPerProgress = new LinkedList<>();
+        this.samples = new LinkedList<>();
 
         this.timer.scheduleAtFixedRate(new TimerTask() {
             @Override
@@ -62,13 +63,18 @@ public class ProgressTracker {
         this.progressSupplier = progressSupplier;
         this.lastTime = System.currentTimeMillis();
         this.lastProgress = progressSupplier.getAsDouble();
-        this.timesPerProgress.clear();
+        this.samples.clear();
     }
 
     public synchronized long getAverageTimePerProgress() {
-        return timesPerProgress.stream()
-                .collect(Collectors.averagingLong(Long::longValue))
-                .longValue();
+        long sumTime = 0L;
+        double sumProgress = 0d;
+        for (Sample sample : samples) {
+            sumTime += sample.deltaTime();
+            sumProgress += sample.deltaProgress();
+        }
+        if (sumProgress <= 1e-9d || sumTime <= 0L) return 0L;
+        return (long) (sumTime / sumProgress);
     }
 
     private synchronized void update() {
@@ -78,11 +84,15 @@ public class ProgressTracker {
         long deltaTime = now - lastTime;
         double deltaProgress = progress - lastProgress;
 
-        if (deltaProgress != 0) {
-            long totalDuration = (long) (deltaTime / deltaProgress);
+        if (deltaProgress < 0d) {
+            this.lastTime = now;
+            this.lastProgress = progress;
+            return;
+        }
 
-            timesPerProgress.addLast(totalDuration);
-            while (timesPerProgress.size() > averagingCount) timesPerProgress.removeFirst();
+        if (deltaProgress > 0d && deltaTime > 0L) {
+            samples.addLast(new Sample(deltaTime, deltaProgress));
+            while (samples.size() > averagingCount) samples.removeFirst();
 
             this.lastTime = now;
             this.lastProgress = progress;
