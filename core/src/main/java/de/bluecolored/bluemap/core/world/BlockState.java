@@ -60,6 +60,12 @@ public class BlockState {
     private final boolean isAir, isWater, isWaterlogged;
     private int liquidLevel = -1, redstonePower = -1;
 
+    // Atomic JMM-safe per-BlockState memoization of immutable ResourcePack lookups
+    public record RpStateMemo(Object rp, de.bluecolored.bluemap.core.resources.pack.resourcepack.blockstate.BlockState state) {}
+    public record RpPropsMemo(Object rp, BlockProperties props) {}
+    public transient volatile RpStateMemo rpStateMemo;
+    public transient volatile RpPropsMemo rpPropsMemo;
+
     public BlockState(@NotNull Key id) {
         this(id, Collections.emptyMap());
     }

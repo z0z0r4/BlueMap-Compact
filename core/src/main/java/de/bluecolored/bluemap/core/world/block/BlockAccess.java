@@ -58,4 +58,11 @@ public interface BlockAccess {
         return getLightData().getBlockLight();
     }
 
+    default boolean isUniformBiomeNeighborhood() {
+        return false;
+    }
+
+    default void releaseChunkRefs() {
+    }
+
 }

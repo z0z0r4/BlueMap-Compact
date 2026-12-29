@@ -33,6 +33,7 @@ public class Block implements BlockAccess {
 
     @Getter private final World world;
     @Getter private int x, y, z;
+    private int chunkX = Integer.MIN_VALUE, chunkZ = Integer.MIN_VALUE;
 
     private @Nullable Chunk chunk;
 
@@ -53,7 +54,12 @@ public class Block implements BlockAccess {
         if (this.x == x && this.z == z){
             if (this.y == y) return;
         } else {
-            this.chunk = null; //only reset the chunk if x or z have changed
+            int ncx = x >> 4, ncz = z >> 4;
+            if (ncx != this.chunkX || ncz != this.chunkZ) {
+                this.chunk = null; // only reset chunk when crossing a 16x16 chunk boundary
+                this.chunkX = ncx;
+                this.chunkZ = ncz;
+            }
         }
 
         this.x = x;
@@ -112,6 +118,24 @@ public class Block implements BlockAccess {
     @Override
     public int getOceanFloorY() {
         return getChunk().getOceanFloorY(x, z);
+    }
+
+    @Override
+    public boolean isUniformBiomeNeighborhood() {
+        return getChunk().isUniformNonSwampBiome5x3x5(x, y, z);
+    }
+
+    @Override
+    public void releaseChunkRefs() {
+        this.chunk = null;
+        this.chunkX = Integer.MIN_VALUE;
+        this.chunkZ = Integer.MIN_VALUE;
+        this.blockState = null;
+        this.lightData.set(-1, -1);
+        this.biome = null;
+        this.isBlockEntitySet = false;
+        this.blockEntity = null;
+        this.y = Integer.MIN_VALUE;
     }
 
 }

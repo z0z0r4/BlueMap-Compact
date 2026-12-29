@@ -93,8 +93,12 @@ public class ExtendedBlock implements BlockAccess {
         this.insideRenderBounds = extendedBlock.insideRenderBounds;
         this.isCaveCalculated = extendedBlock.isCaveCalculated;
         this.isCave = extendedBlock.isCave;
-        this.renderMask = extendedBlock.renderMask;
-        this.maskArea.copyFrom(extendedBlock.maskArea);
+        if (extendedBlock.renderMask != null) {
+            this.renderMask = extendedBlock.renderMask;
+            this.maskArea.copyFrom(extendedBlock.maskArea);
+        } else if (!this.maskArea.isInside(extendedBlock.x, extendedBlock.z)) {
+            this.renderMask = null;
+        }
     }
 
     @Override
@@ -128,6 +132,21 @@ public class ExtendedBlock implements BlockAccess {
     @Override
     public int getOceanFloorY() {
         return blockAccess.getOceanFloorY();
+    }
+
+    @Override
+    public boolean isUniformBiomeNeighborhood() {
+        return blockAccess.isUniformBiomeNeighborhood();
+    }
+
+    @Override
+    public void releaseChunkRefs() {
+        this.blockAccess.releaseChunkRefs();
+        this.properties = null;
+        this.renderMask = null;
+        this.insideRenderBoundsCalculated = false;
+        this.isCaveCalculated = false;
+        this.y = Integer.MIN_VALUE;
     }
 
     public BlockProperties getProperties() {

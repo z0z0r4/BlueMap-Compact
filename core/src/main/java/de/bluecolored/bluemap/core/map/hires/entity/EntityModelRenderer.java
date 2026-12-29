@@ -24,25 +24,28 @@
  */
 package de.bluecolored.bluemap.core.map.hires.entity;
 
-import com.github.benmanes.caffeine.cache.LoadingCache;
 import de.bluecolored.bluemap.core.map.TextureGallery;
 import de.bluecolored.bluemap.core.map.hires.RenderSettings;
 import de.bluecolored.bluemap.core.map.hires.TileModelView;
 import de.bluecolored.bluemap.core.resources.pack.resourcepack.ResourcePack;
 import de.bluecolored.bluemap.core.resources.pack.resourcepack.entitystate.EntityState;
 import de.bluecolored.bluemap.core.resources.pack.resourcepack.entitystate.Part;
-import de.bluecolored.bluemap.core.util.Caches;
 import de.bluecolored.bluemap.core.world.Entity;
 import de.bluecolored.bluemap.core.world.block.BlockNeighborhood;
+
+import java.util.IdentityHashMap;
 
 public class EntityModelRenderer {
 
     private final ResourcePack resourcePack;
-    private final LoadingCache<EntityRendererType, EntityRenderer> entityRenderers;
+    private final TextureGallery textureGallery;
+    private final RenderSettings renderSettings;
+    private final IdentityHashMap<EntityRendererType, EntityRenderer> entityRenderers = new IdentityHashMap<>(4);
 
     public EntityModelRenderer(ResourcePack resourcePack, TextureGallery textureGallery, RenderSettings renderSettings) {
         this.resourcePack = resourcePack;
-        this.entityRenderers = Caches.build(type -> type.create(resourcePack, textureGallery, renderSettings));
+        this.textureGallery = textureGallery;
+        this.renderSettings = renderSettings;
     }
 
     public void render(Entity entity, BlockNeighborhood block, TileModelView tileModel) {
@@ -57,7 +60,7 @@ public class EntityModelRenderer {
         //noinspection ForLoopReplaceableByForEach
         for (int i = 0; i < parts.length; i++) {
             Part part = parts[i];
-            entityRenderers.get(part.getRenderer())
+            entityRenderers.computeIfAbsent(part.getRenderer(), t -> t.create(resourcePack, textureGallery, renderSettings))
                     .render(entity, block, part, tileModel.initialize());
         }
 

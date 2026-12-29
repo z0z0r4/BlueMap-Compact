@@ -24,7 +24,6 @@
  */
 package de.bluecolored.bluemap.core.resources.pack.resourcepack;
 
-import com.github.benmanes.caffeine.cache.LoadingCache;
 import de.bluecolored.bluemap.core.BlueMap;
 import de.bluecolored.bluemap.core.logger.Logger;
 import de.bluecolored.bluemap.core.map.hires.block.color.BlockColorCalculator;
@@ -57,6 +56,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
@@ -85,8 +85,9 @@ public class ResourcePack extends Pack {
     private final BlockColorsConfig blockColorsConfig;
     private final BlockPropertiesConfig blockPropertiesConfig;
 
-    private final LoadingCache<de.bluecolored.bluemap.core.world.BlockState, BlockState> blockStateCache;
-    private final LoadingCache<de.bluecolored.bluemap.core.world.BlockState, BlockProperties> blockPropertiesCache;
+    private final ConcurrentHashMap<de.bluecolored.bluemap.core.world.BlockState, BlockState> blockStateCache;
+    private final ConcurrentHashMap<de.bluecolored.bluemap.core.world.BlockState, BlockProperties> blockPropertiesCache;
+    private static final BlockState NULL_BLOCK_STATE_SENTINEL = new BlockState((de.bluecolored.bluemap.core.resources.pack.resourcepack.blockstate.Variants) null);
 
     private final Map<Extension<?>, ResourcePackExtension> extensions;
 
@@ -103,8 +104,8 @@ public class ResourcePack extends Pack {
         this.blockColorsConfig = new BlockColorsConfig();
         this.blockPropertiesConfig = new BlockPropertiesConfig();
 
-        this.blockStateCache = Caches.build(this::loadBlockState);
-        this.blockPropertiesCache = Caches.build(this::loadBlockProperties);
+        this.blockStateCache = new ConcurrentHashMap<>(2048);
+        this.blockPropertiesCache = new ConcurrentHashMap<>(2048);
 
         this.extensions = new HashMap<>();
         for (Extension<?> extensionType : Extension.REGISTRY.values())
@@ -357,7 +358,17 @@ public class ResourcePack extends Pack {
     }
 
     public BlockState getBlockState(de.bluecolored.bluemap.core.world.BlockState blockState) {
-        return blockStateCache.get(blockState);
+        var memo = blockState.rpStateMemo;
+        if (memo != null && memo.rp() == this) {
+            return memo.state();
+        }
+        BlockState res = blockStateCache.computeIfAbsent(blockState, k -> {
+            BlockState loaded = loadBlockState(k);
+            return loaded != null ? loaded : NULL_BLOCK_STATE_SENTINEL;
+        });
+        BlockState actual = (res == NULL_BLOCK_STATE_SENTINEL) ? null : res;
+        blockState.rpStateMemo = new de.bluecolored.bluemap.core.world.BlockState.RpStateMemo(this, actual);
+        return actual;
     }
 
     private BlockState loadBlockState(de.bluecolored.bluemap.core.world.BlockState blockState) {
@@ -369,7 +380,13 @@ public class ResourcePack extends Pack {
     }
 
     public BlockProperties getBlockProperties(de.bluecolored.bluemap.core.world.BlockState state) {
-        return blockPropertiesCache.get(state);
+        var memo = state.rpPropsMemo;
+        if (memo != null && memo.rp() == this) {
+            return memo.props();
+        }
+        BlockProperties props = blockPropertiesCache.computeIfAbsent(state, this::loadBlockProperties);
+        state.rpPropsMemo = new de.bluecolored.bluemap.core.world.BlockState.RpPropsMemo(this, props);
+        return props;
     }
 
     private BlockProperties loadBlockProperties(de.bluecolored.bluemap.core.world.BlockState state) {

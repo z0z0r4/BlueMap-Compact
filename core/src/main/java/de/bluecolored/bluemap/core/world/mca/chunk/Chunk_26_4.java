@@ -75,6 +75,7 @@ public class Chunk_26_4 extends MCAChunk {
 
     private final Section[] sections;
     private final int sectionMin, sectionMax;
+    private final int contentMinY, contentMaxY;
 
     private final Map<Long, BlockEntity> blockEntities;
 
@@ -112,22 +113,37 @@ public class Chunk_26_4 extends MCAChunk {
 
             // load sections into ordered array
             this.sections = new Section[1 + max - min];
+            int cMin = Integer.MAX_VALUE;
+            int cMax = Integer.MIN_VALUE;
             for (SectionData sectionData : sectionsData) {
                 Section section = new Section(getWorld(), sectionData);
                 int y = section.getSectionY();
 
                 if (min > y) min = y;
                 if (max < y) max = y;
+                if (!section.isEmptyAirAndNoBlockLight()) {
+                    if (cMin > y) cMin = y;
+                    if (cMax < y) cMax = y;
+                }
 
                 this.sections[section.sectionY - min] = section;
             }
 
             this.sectionMin = min;
             this.sectionMax = max;
+            if (cMin <= cMax) {
+                this.contentMinY = cMin * 16;
+                this.contentMaxY = cMax * 16 + 15;
+            } else {
+                this.contentMinY = 0;
+                this.contentMaxY = -1;
+            }
         } else {
             this.sections = new Section[0];
             this.sectionMin = 0;
             this.sectionMax = 0;
+            this.contentMinY = 0;
+            this.contentMaxY = -1;
         }
 
         // load block-entities
@@ -184,12 +200,84 @@ public class Chunk_26_4 extends MCAChunk {
 
     @Override
     public int getMinY(int x, int z) {
-        return sectionMin * 16;
+        return contentMinY;
     }
 
     @Override
     public int getMaxY(int x, int z) {
-        return sectionMax * 16 + 15;
+        return contentMaxY;
+    }
+
+    @Override
+    public boolean isSectionEmpty(int sectionY) {
+        Section s = getSection(sectionY);
+        return s == null || s.isEmptyAirAndNoBlockLight();
+    }
+
+    @Override
+    public int getBlockLightLevel(int x, int y, int z) {
+        if (!hasLightData) return 0;
+        Section section = getSection(y >> 4);
+        return section == null ? 0 : section.getBlockLightLevel(x, y, z);
+    }
+
+    @Override
+    public boolean isZeroSkyLightInterior14(int x, int y, int z) {
+        if (!hasLightData) return false;
+        int lx = x & 15, lz = z & 15;
+        if (lx == 0 || lx == 15 || lz == 0 || lz == 15) return false;
+        int sy = y >> 4;
+        Section s = getSection(sy);
+        if (s == null) return sy < sectionMin;
+        int ly = y & 15;
+        if (s.skyLight.length == 0) {
+            if (ly >= 1 && ly <= 14) return true;
+            if (ly == 0) {
+                Section sd = getSection(sy - 1);
+                return sd == null ? (sy - 1 < sectionMin) : sd.getSkyLightAtLocal(lx, 15, lz) == 0;
+            }
+            Section su = getSection(sy + 1);
+            return su != null && su.getSkyLightAtLocal(lx, 0, lz) == 0;
+        }
+        if (s.getSkyLightAtLocal(lx, ly, lz) != 0
+                || s.getSkyLightAtLocal(lx - 1, ly, lz) != 0
+                || s.getSkyLightAtLocal(lx + 1, ly, lz) != 0
+                || s.getSkyLightAtLocal(lx, ly, lz - 1) != 0
+                || s.getSkyLightAtLocal(lx, ly, lz + 1) != 0) {
+            return false;
+        }
+        if (ly > 0) {
+            if (s.getSkyLightAtLocal(lx, ly - 1, lz) != 0) return false;
+        } else {
+            Section sd = getSection(sy - 1);
+            if (sd != null ? sd.getSkyLightAtLocal(lx, 15, lz) != 0 : (sy - 1 >= sectionMin && skyLight != 0)) return false;
+        }
+        if (ly < 15) {
+            return s.getSkyLightAtLocal(lx, ly + 1, lz) == 0;
+        } else {
+            Section su = getSection(sy + 1);
+            return su != null ? su.getSkyLightAtLocal(lx, 0, lz) == 0 : skyLight == 0;
+        }
+    }
+
+    @Override
+    public boolean isUniformNonSwampBiome5x3x5(int x, int y, int z) {
+        int lx = x & 15, lz = z & 15;
+        if (lx < 2 || lx > 13 || lz < 2 || lz > 13) return false;
+        int sy = y >> 4;
+        Section s = getSection(sy);
+        if (s == null || s.biomePalette.length != 1) return false;
+        Biome b = s.biomePalette[0];
+        if (b.getGrassColorModifier() == de.bluecolored.bluemap.core.world.biome.GrassColorModifier.SWAMP) return false;
+        int ly = y & 15;
+        if (ly == 0) {
+            Section sd = getSection(sy - 1);
+            if (sd == null || sd.biomePalette.length != 1 || sd.biomePalette[0] != b) return false;
+        } else if (ly == 15) {
+            Section su = getSection(sy + 1);
+            if (su == null || su.biomePalette.length != 1 || su.biomePalette[0] != b) return false;
+        }
+        return true;
     }
 
     @Override
@@ -237,6 +325,7 @@ public class Chunk_26_4 extends MCAChunk {
         private final PackedIntArrayAccess biomes;
         private final byte[] blockLight;
         private final byte[] skyLight;
+        private final boolean emptyAirAndNoBlockLight;
 
         public Section(MCAWorld world, SectionData sectionData) {
             this.sectionY = sectionData.y;
@@ -250,11 +339,36 @@ public class Chunk_26_4 extends MCAChunk {
                 this.biomePalette[i] = biome;
             }
 
-            this.blocks = new PackedIntArrayAccess(sectionData.blockStates.data, BLOCKS_PER_SECTION);
-            this.biomes = new PackedIntArrayAccess(Math.max(ceilLog2(this.biomePalette.length), 1), sectionData.biomes.data);
+            this.blocks = this.blockPalette.length > 1
+                    ? new PackedIntArrayAccess(sectionData.blockStates.data, BLOCKS_PER_SECTION)
+                    : null;
+            this.biomes = this.biomePalette.length > 1
+                    ? new PackedIntArrayAccess(Math.max(ceilLog2(this.biomePalette.length), 1), sectionData.biomes.data)
+                    : null;
 
             this.blockLight = sectionData.blockLight;
             this.skyLight = sectionData.skyLight;
+            this.emptyAirAndNoBlockLight = (this.blockPalette.length == 0
+                    || (this.blockPalette.length == 1 && this.blockPalette[0].isAir()))
+                    && this.blockLight.length == 0;
+        }
+
+        boolean isEmptyAirAndNoBlockLight() {
+            return emptyAirAndNoBlockLight;
+        }
+
+        int getBlockLightLevel(int x, int y, int z) {
+            if (blockLight.length == 0) return 0;
+            int idx = linearIndex16(x, y, z);
+            int half = idx >> 1;
+            return blockLight.length > half ? MCAUtil.getByteHalf(blockLight[half], (idx & 1) != 0) : 0;
+        }
+
+        int getSkyLightAtLocal(int lx, int ly, int lz) {
+            if (skyLight.length == 0) return 0;
+            int idx = (ly << 8) | (lz << 4) | lx;
+            int half = idx >> 1;
+            return skyLight.length > half ? MCAUtil.getByteHalf(skyLight[half], (idx & 1) != 0) : 0;
         }
 
         public BlockState getBlockState(int x, int y, int z) {

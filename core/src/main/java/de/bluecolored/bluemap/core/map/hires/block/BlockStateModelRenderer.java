@@ -24,32 +24,48 @@
  */
 package de.bluecolored.bluemap.core.map.hires.block;
 
-import com.github.benmanes.caffeine.cache.LoadingCache;
 import de.bluecolored.bluemap.core.map.TextureGallery;
 import de.bluecolored.bluemap.core.map.hires.RenderSettings;
 import de.bluecolored.bluemap.core.map.hires.TileModelView;
 import de.bluecolored.bluemap.core.resources.pack.resourcepack.ResourcePack;
 import de.bluecolored.bluemap.core.resources.pack.resourcepack.blockstate.Variant;
-import de.bluecolored.bluemap.core.util.Caches;
 import de.bluecolored.bluemap.core.util.math.Color;
 import de.bluecolored.bluemap.core.world.BlockState;
 import de.bluecolored.bluemap.core.world.block.BlockNeighborhood;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.function.Consumer;
 
 public class BlockStateModelRenderer {
 
     private final ResourcePack resourcePack;
-    private final LoadingCache<BlockRendererType, BlockRenderer> blockRenderers;
+    private final RenderSettings renderSettings;
+    private final TextureGallery textureGallery;
+    private final BlockRenderer defaultRenderer;
+    private final BlockRenderer liquidRenderer;
+    private final BlockRenderer missingRenderer;
+    private IdentityHashMap<BlockRendererType, BlockRenderer> customRenderers;
 
     private final List<Variant> variants = new ArrayList<>();
     private final Consumer<Variant> addVariant = variants::add;
 
     public BlockStateModelRenderer(ResourcePack resourcePack, TextureGallery textureGallery, RenderSettings renderSettings) {
         this.resourcePack = resourcePack;
-        this.blockRenderers = Caches.build(type -> type.create(resourcePack, textureGallery, renderSettings));
+        this.textureGallery = textureGallery;
+        this.renderSettings = renderSettings;
+        this.defaultRenderer = BlockRendererType.DEFAULT.create(resourcePack, textureGallery, renderSettings);
+        this.liquidRenderer = BlockRendererType.LIQUID.create(resourcePack, textureGallery, renderSettings);
+        this.missingRenderer = BlockRendererType.MISSING.create(resourcePack, textureGallery, renderSettings);
+    }
+
+    private BlockRenderer getRenderer(BlockRendererType type) {
+        if (type == BlockRendererType.DEFAULT) return defaultRenderer;
+        if (type == BlockRendererType.LIQUID) return liquidRenderer;
+        if (type == BlockRendererType.MISSING) return missingRenderer;
+        if (customRenderers == null) customRenderers = new IdentityHashMap<>(4);
+        return customRenderers.computeIfAbsent(type, t -> t.create(resourcePack, textureGallery, renderSettings));
     }
 
     public void render(BlockNeighborhood block, TileModelView blockModel, Color blockColor) {
@@ -94,7 +110,7 @@ public class BlockStateModelRenderer {
             variantColor.set(0f, 0f, 0f, 0f, true);
 
             Variant variant = variants.get(i);
-            blockRenderers.get(variant.getRenderer())
+            getRenderer(variant.getRenderer())
                     .render(block, variant, tileModel.initialize(), variantColor);
 
             if (variantColor.a > blockColorOpacity)

@@ -210,7 +210,9 @@ public class ResourceModelRenderer implements BlockRenderer {
         // face culling
         if (renderSettings.isRenderTopOnly() && faceRotationVector.y < 0.01) return;
         if (face.getCullface() != null) {
-            ExtendedBlock b = getRotationRelativeBlock(face.getCullface());
+            ExtendedBlock b = (face.getCullface() == faceDir)
+                    ? facedBlockNeighbor
+                    : getRotationRelativeBlock(face.getCullface());
             BlockProperties p = b.getProperties();
             if (p.isCulling()) return;
             if (p.getCullingIdentical() && b.getBlockState().equals(block.getBlockState())) return;
@@ -405,8 +407,11 @@ public class ResourceModelRenderer implements BlockRenderer {
 
     private final VectorM3f rotationRelativeBlockDirection = new VectorM3f(0, 0, 0);
     private ExtendedBlock getRotationRelativeBlock(int dx, int dy, int dz){
+        if (!variant.isTransformed()) {
+            return block.getNeighborBlock(dx, dy, dz);
+        }
         rotationRelativeBlockDirection.set(dx, dy, dz);
-        makeRotationRelative(rotationRelativeBlockDirection);
+        rotationRelativeBlockDirection.rotateAndScale(variant.getTransformMatrix());
 
         return block.getNeighborBlock(
                 Math.round(rotationRelativeBlockDirection.x),

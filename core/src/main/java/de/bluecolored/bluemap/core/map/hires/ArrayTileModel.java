@@ -93,7 +93,12 @@ public class ArrayTileModel implements TileModel {
     public int add(int count) {
         ensureCapacity(count);
         int start = this.size;
-        this.size += count;
+        int end = start + count;
+        for (int i = start; i < end; i++) {
+            occluder[i] = false;
+            randomYRot4[i] = false;
+        }
+        this.size = end;
         return start;
     }
 

@@ -38,6 +38,7 @@ import java.nio.channels.ReadableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
 import java.util.regex.Pattern;
 
 @Getter
@@ -125,13 +126,16 @@ public class MCARegion<T> implements Region<T> {
             // read the header
             readFully(channel, header, 0, header.length);
 
-            // iterate over all chunks
+            long[] toLoad = null;
+            int loadCount = 0;
+
+            // iterate over all chunks in header and collect filtered entries
             for (int x = 0; x < 32; x++) {
                 for (int z = 0; z < 32; z++) {
                     int xzChunk = (z & 0b11111) << 5 | (x & 0b11111);
 
-                    int size = (header[xzChunk * 4 + 3] & 0xFF) * 4096;
-                    if (size <= 0) continue;
+                    int sizeSectors = header[xzChunk * 4 + 3] & 0xFF;
+                    if (sizeSectors <= 0) continue;
 
                     int chunkX = chunkStartX + x;
                     int chunkZ = chunkStartZ + z;
@@ -142,30 +146,49 @@ public class MCARegion<T> implements Region<T> {
                     timestamp |= (header[i++] & 0xFF) << 8;
                     timestamp |= header[i] & 0xFF;
 
-                    // load chunk only if consumers filter returns true
                     if (consumer.filter(chunkX, chunkZ, timestamp)) {
                         i = xzChunk * 4;
-                        long offset = (header[i++] & 0xFF) << 16;
-                        offset |= (header[i++] & 0xFF) << 8;
-                        offset |= header[i] & 0xFF;
-                        offset *= 4096;
-
-                        if (chunkDataBuffer == null || chunkDataBuffer.length < size)
-                            chunkDataBuffer = new byte[size];
-
-                        channel.position(offset);
-                        readFully(channel, chunkDataBuffer, 0, size);
-
-                        try {
-                            T chunk = loadChunk(chunkX, chunkZ, chunkDataBuffer, size);
-                            consumer.accept(chunkX, chunkZ, chunk);
-                        } catch (IOException ex) {
-                            consumer.fail(chunkX, chunkZ, ex);
-                        } catch (Exception ex) {
-                            consumer.fail(chunkX, chunkZ, new IOException(ex));
+                        long offsetSectors = ((header[i++] & 0xFFL) << 16)
+                                | ((header[i++] & 0xFFL) << 8)
+                                | (header[i] & 0xFFL);
+                        if (toLoad == null) {
+                            toLoad = new long[64];
+                        } else if (loadCount == toLoad.length) {
+                            toLoad = Arrays.copyOf(toLoad, toLoad.length * 2);
                         }
-
+                        toLoad[loadCount++] = (offsetSectors << 20)
+                                | (((long) sizeSectors) << 10)
+                                | (((long) z) << 5)
+                                | ((long) x);
                     }
+                }
+            }
+
+            if (loadCount > 1) {
+                Arrays.sort(toLoad, 0, loadCount);
+            }
+
+            // read matched chunks in ascending file-offset order (eliminates backward HDD seeks)
+            for (int k = 0; k < loadCount; k++) {
+                long entry = toLoad[k];
+                long offset = (entry >>> 20) * 4096L;
+                int size = ((int) ((entry >>> 10) & 0xFFL)) * 4096;
+                int chunkZ = chunkStartZ + (int) ((entry >>> 5) & 31L);
+                int chunkX = chunkStartX + (int) (entry & 31L);
+
+                if (chunkDataBuffer == null || chunkDataBuffer.length < size)
+                    chunkDataBuffer = new byte[size];
+
+                channel.position(offset);
+                readFully(channel, chunkDataBuffer, 0, size);
+
+                try {
+                    T chunk = loadChunk(chunkX, chunkZ, chunkDataBuffer, size);
+                    consumer.accept(chunkX, chunkZ, chunk);
+                } catch (IOException ex) {
+                    consumer.fail(chunkX, chunkZ, ex);
+                } catch (Exception ex) {
+                    consumer.fail(chunkX, chunkZ, new IOException(ex));
                 }
             }
         } catch (IOException | RuntimeException ex) {

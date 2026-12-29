@@ -1139,6 +1139,7 @@ public class BMTWriter implements Closeable {
 
         VectorM3f nA = new VectorM3f(0, 0, 0);
         VectorM3f nB = new VectorM3f(0, 0, 0);
+        int[] pairOut = new int[6];
         int q = 0;
 
         int t = 0;
@@ -1165,16 +1166,14 @@ public class BMTWriter implements Closeable {
 
                 if (Math.abs(nA.x - nB.x) < 1e-4f &&
                         Math.abs(nA.y - nB.y) < 1e-4f &&
-                        Math.abs(nA.z - nB.z) < 1e-4f) {
-                    int[] match = findQuadPairing(t, t + 1, pos, uv, ao);
-                    if (match != null) {
-                        tA = match[0];
-                        tB = match[1];
-                        pairedV0 = match[2];
-                        pairedV1 = match[3];
-                        pairedV2 = match[4];
-                        pairedV3 = match[5];
-                    }
+                        Math.abs(nA.z - nB.z) < 1e-4f &&
+                        findQuadPairing(t, t + 1, pos, uv, ao, pairOut)) {
+                    tA = pairOut[0];
+                    tB = pairOut[1];
+                    pairedV0 = pairOut[2];
+                    pairedV1 = pairOut[3];
+                    pairedV2 = pairOut[4];
+                    pairedV3 = pairOut[5];
                 }
             }
 
@@ -1225,13 +1224,11 @@ public class BMTWriter implements Closeable {
         return col[ca] == col[cb] && col[ca + 1] == col[cb + 1] && col[ca + 2] == col[cb + 2];
     }
 
-    private static int[] findQuadPairing(int t1, int t2, float[] pos, float[] uv, float[] ao) {
-        int[] r = tryPairOrder(t1, t2, pos, uv, ao);
-        if (r != null) return r;
-        return tryPairOrder(t2, t1, pos, uv, ao);
+    private static boolean findQuadPairing(int t1, int t2, float[] pos, float[] uv, float[] ao, int[] out) {
+        return tryPairOrder(t1, t2, pos, uv, ao, out) || tryPairOrder(t2, t1, pos, uv, ao, out);
     }
 
-    private static int[] tryPairOrder(int tA, int tB, float[] pos, float[] uv, float[] ao) {
+    private static boolean tryPairOrder(int tA, int tB, float[] pos, float[] uv, float[] ao, int[] out) {
         int baseA = tA * 3;
         int baseB = tB * 3;
         for (int i = 0; i < 3; i++) {
@@ -1240,11 +1237,17 @@ public class BMTWriter implements Closeable {
                 int j1 = (j + 1) % 3;
                 if (sameVertex(baseA + i, baseB + j, pos, uv, ao) &&
                         sameVertex(baseA + i2, baseB + j1, pos, uv, ao)) {
-                    return new int[]{tA, tB, i, (i + 1) % 3, i2, (j + 2) % 3};
+                    out[0] = tA;
+                    out[1] = tB;
+                    out[2] = i;
+                    out[3] = (i + 1) % 3;
+                    out[4] = i2;
+                    out[5] = (j + 2) % 3;
+                    return true;
                 }
             }
         }
-        return null;
+        return false;
     }
 
     private static boolean sameVertex(int va, int vb, float[] pos, float[] uv, float[] ao) {
