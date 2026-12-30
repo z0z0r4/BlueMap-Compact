@@ -69,6 +69,7 @@ import java.util.function.Predicate;
 public class BmMap {
 
     private static final long SAVE_DEBOUNCE_MILLIS = 15_000;
+    private static final int TILE_LOCK_STRIPES = 256;
     public static final String HIDDEN_MASKS_STATE_FILE = "hidden-masks.dat";
     public static final String LOWRES_MASKS_STATE_FILE = "lowres-masks.dat";
 
@@ -105,6 +106,22 @@ public class BmMap {
     @Getter(AccessLevel.NONE) private long renderTimeSumNanos;
     @Getter(AccessLevel.NONE) private long tilesRendered;
     @Getter(AccessLevel.NONE) private final AtomicBoolean debounceScheduled = new AtomicBoolean(false);
+    @Getter(AccessLevel.NONE) private final Object[] tileLocks = createTileLockStripes();
+
+    private static Object[] createTileLockStripes() {
+        Object[] locks = new Object[TILE_LOCK_STRIPES];
+        for (int i = 0; i < TILE_LOCK_STRIPES; i++) locks[i] = new Object();
+        return locks;
+    }
+
+    /**
+     * Returns a striped lock object for synchronizing cross-region border tile updates.
+     */
+    public Object tileLock(int tileX, int tileZ) {
+        int h = (tileX * 73428767) ^ (tileZ * 912931);
+        h ^= (h >>> 16);
+        return tileLocks[h & (TILE_LOCK_STRIPES - 1)];
+    }
 
     public BmMap(String id, String name, World world, MapStorage storage, ResourcePack resourcePack, MapSettings settings) throws IOException, InterruptedException {
         this(id, name, world, storage, resourcePack, settings, Runtime.getRuntime().availableProcessors());

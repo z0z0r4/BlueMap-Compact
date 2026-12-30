@@ -91,7 +91,7 @@ public class FileItemStorage implements ItemStorage {
 
     @Override
     public void delete() throws IOException {
-        if (Files.exists(file)) Files.delete(file);
+        Files.deleteIfExists(file);
     }
 
     @Override
