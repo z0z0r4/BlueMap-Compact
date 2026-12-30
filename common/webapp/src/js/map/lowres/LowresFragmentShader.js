@@ -46,6 +46,8 @@ uniform float distance;
 uniform float sunlightStrength;
 uniform float ambientLight;
 uniform TileMap hiresTileMap;
+uniform TileMap lowres1TileMap;
+uniform TileMap lowres2TileMap;
 uniform sampler2D textureImage;
 uniform vec2 tileSize;
 uniform vec2 textureSize;
@@ -83,15 +85,26 @@ vec3 adjustColor(vec3 color) {
 	return vec3(color * max(sunlightStrength * sunlightStrength, ambientLight));
 }
 
+bool isTileLoaded(TileMap tm, vec2 worldXZ) {
+	if (tm.size <= 0.0) return false;
+	vec2 cell = floor((worldXZ - tm.translate) / tm.scale);
+	vec2 uv = (cell - tm.pos + 0.5) / tm.size + 0.5;
+	if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return false;
+	return texture(tm.map, uv).r > 0.5;
+}
+
 void main() {
-	//discard if hires tile is loaded at that position
-	if (distance < 1000.0 && texture(hiresTileMap.map, ((vWorldPosition.xz - hiresTileMap.translate) / hiresTileMap.scale - hiresTileMap.pos) / hiresTileMap.size + 0.5).r > 0.75) discard;
+	// discard if hires tile is loaded at that exact cell
+	if (distance < 1000.0 && isTileLoaded(hiresTileMap, vWorldPosition.xz)) discard;
+	// discard coarse LOD 2/3 wherever a finer lowres LOD tile is already loaded and visible (prevents 5x5 / 25x25 void-border fringe)
+	if (lod > 1.5 && isTileLoaded(lowres1TileMap, vWorldPosition.xz)) discard;
+	if (lod > 2.5 && isTileLoaded(lowres2TileMap, vWorldPosition.xz)) discard;
 	
 	vec4 color = texture(textureImage, posToColorUV(vPosition.xz));
 	vec4 meta = texture(textureImage, posToMetaUV(vPosition.xz));
 	bool isVoid = (color.a == 0.0 || meta.a < 0.5);
 	bool isFullValid = (color.a >= 0.999 && meta.a >= 0.5);
-	if (distance < 800.0 && (isVoid || color.a < 0.5)) discard;
+	if (distance < 1000.0 && (isVoid || color.a < (lod > 1.5 ? 0.999 : 0.5))) discard;
 	
 	// blend out lowres if too close
 	if (lod > 1.0 && vDistance < 10.0 * lodScale * lod) discard;

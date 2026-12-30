@@ -65,8 +65,8 @@ export class ControlsManager {
 
 		this._controls = null;
 
-		// start
-		this.distance = 300;
+		// start (match resetCamera default 1500 so first frame before resetCamera does not prematurely trigger <1000 hires load)
+		this.distance = 1500;
 		this.position.set(0, 0, 0);
 		this.rotation = 0;
 		this.angle = 0;
@@ -156,12 +156,17 @@ export class ControlsManager {
 				}
 			}
 
+			const prevDist = this.lastMapUpdateDistance;
+			const distCrossedHires = prevDist !== null && ((this.distance < 1000) !== (prevDist < 1000));
+			const distScaled = prevDist !== null && Math.abs(this.distance - prevDist) >= Math.max(200, prevDist * 0.25);
+
 			if (
 				this.lastMapUpdatePosition === null ||
-				this.lastMapUpdateDistance === null ||
+				prevDist === null ||
 				Math.abs(this.lastMapUpdatePosition.x - this.position.x) >= triggerDistance ||
 				Math.abs(this.lastMapUpdatePosition.z - this.position.z) >= triggerDistance ||
-				(this.distance < 1000 && this.lastMapUpdateDistance >= 1000)
+				distCrossedHires ||
+				distScaled
 			) {
 				this.lastMapUpdatePosition = this.position.clone();
 				this.lastMapUpdateDistance = this.distance;

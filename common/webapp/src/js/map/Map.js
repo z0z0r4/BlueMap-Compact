@@ -104,10 +104,16 @@ export class Map {
 		this.hiresTileManager = null;
 		/** @type {TileManager[]} */
 		this.lowresTileManager = null;
+
+		this.hiresLoaded = false;
+		this.hiresLoadingPromise = null;
+		this._pendingHiresArea = null;
+		this._hiresParams = null;
+		this._unloadGeneration = 0;
 	}
 
 	/**
-	 * Loads textures and materials for this map so it is ready to load map-tiles
+	 * Loads settings and lowres tile managers immediately; defers textures.json until hires (<1000) is entered.
 	 * @param hiresVertexShader {string}
 	 * @param hiresFragmentShader {string}
 	 * @param lowresVertexShader {string}
@@ -117,45 +123,82 @@ export class Map {
 	 * @returns {Promise<void>}
 	 */
 	load(hiresVertexShader, hiresFragmentShader, lowresVertexShader, lowresFragmentShader, uniforms, revalidatedUrls) {
-		this.unload()
+		this.unload();
 
-		let settingsPromise = this.loadSettings(revalidatedUrls);
-		let textureFilePromise = this.loadTexturesFile(revalidatedUrls);
-
+		this._hiresParams = { hiresVertexShader, hiresFragmentShader, uniforms, revalidatedUrls };
 		this.lowresMaterial = this.createLowresMaterial(lowresVertexShader, lowresFragmentShader, uniforms);
 
-		return Promise.all([settingsPromise, textureFilePromise])
-            .then(values => {
-                let textures = values[1];
-                if (textures === null) throw new Error("Failed to parse textures.json!");
+		return this.loadSettings(revalidatedUrls)
+			.then(() => {
+				this.hiresMaterial = [];
+				this.hiresTileManager = new TileManager(new TileLoader(
+					`${this.data.mapDataRoot}/tiles/0/`,
+					this.hiresMaterial,
+					this.data.hires,
+					this.loadBlocker,
+					revalidatedUrls,
+					this.data.clientDecompression
+				), this.onTileLoad("hires"), this.onTileUnload("hires"), this.events);
 
-                this.hiresMaterial = this.createHiresMaterial(hiresVertexShader, hiresFragmentShader, uniforms, textures);
+				this.lowresTileManager = [];
+				for (let i = 0; i < this.data.lowres.lodCount; i++) {
+					this.lowresTileManager[i] = new TileManager(new LowresTileLoader(
+						`${this.data.mapDataRoot}/tiles/`,
+						this.data.lowres,
+						i + 1,
+						lowresVertexShader,
+						lowresFragmentShader,
+						uniforms,
+						async () => {},
+						revalidatedUrls
+					), this.onTileLoad("lowres"), this.onTileUnload("lowres"), this.events);
+				}
 
-                this.hiresTileManager = new TileManager(new TileLoader(
-									`${this.data.mapDataRoot}/tiles/0/`,
-									this.hiresMaterial,
-									this.data.hires,
-									this.loadBlocker,
-									revalidatedUrls,
-									this.data.clientDecompression
-								), this.onTileLoad("hires"), this.onTileUnload("hires"), this.events);
+				alert(this.events, `Map '${this.data.id}' is loaded.`, "fine");
+			});
+	}
 
-								this.lowresTileManager = [];
-								for (let i = 0; i < this.data.lowres.lodCount; i++) {
-									this.lowresTileManager[i] = new TileManager(new LowresTileLoader(
-										`${this.data.mapDataRoot}/tiles/`,
-										this.data.lowres,
-										i + 1,
-										lowresVertexShader,
-										lowresFragmentShader,
-										uniforms,
-										async () => {},
-										revalidatedUrls
-									), this.onTileLoad("lowres"), this.onTileUnload("lowres"), this.events);
-								}
+	/**
+	 * Lazily downloads and decodes textures.json on first entry into 3D hires view distance.
+	 * @returns {Promise<boolean>}
+	 */
+	ensureHiresLoaded() {
+		if (this.hiresLoaded) return Promise.resolve(true);
+		if (this.hiresLoadingPromise) return this.hiresLoadingPromise;
+		if (!this._hiresParams || !this.hiresTileManager) return Promise.resolve(false);
 
-                alert(this.events, `Map '${this.data.id}' is loaded.`, "fine");
-            });
+		const gen = this._unloadGeneration;
+		const { hiresVertexShader, hiresFragmentShader, uniforms } = this._hiresParams;
+		const revalidatedUrls = this.hiresTileManager.tileLoader.revalidatedUrls;
+
+		this.hiresLoadingPromise = this.loadTexturesFile(revalidatedUrls)
+			.then(textures => {
+				if (gen !== this._unloadGeneration || !this.hiresTileManager) return false;
+				if (textures === null) throw new Error("Failed to parse textures.json!");
+
+				this.hiresMaterial = this.createHiresMaterial(hiresVertexShader, hiresFragmentShader, uniforms, textures);
+				this.hiresTileManager.tileLoader.material = this.hiresMaterial;
+				this.hiresLoaded = true;
+
+				dispatchEvent(this.events, "bluemapHiresTexturesLoaded", {
+					map: this,
+					textures: this.loadedTextures
+				});
+
+				if (this._pendingHiresArea) {
+					const p = this._pendingHiresArea;
+					this._pendingHiresArea = null;
+					this.hiresTileManager.loadAroundTile(p.x, p.z, p.vx, p.vz);
+				}
+				return true;
+			})
+			.catch(err => {
+				this.hiresLoadingPromise = null;
+				alert(this.events, `Failed to load 3D textures for '${this.data.id}': ${err}`, "warning");
+				return false;
+			});
+
+		return this.hiresLoadingPromise;
 	}
 
 	/**
@@ -238,17 +281,26 @@ export class Map {
 	 * @param z {number}
 	 * @param hiresViewDistance {number}
 	 * @param lowresViewDistance {number}
+	 * @param cameraDistance {number}
 	 */
-	loadMapArea(x, z, hiresViewDistance, lowresViewDistance) {
+	loadMapArea(x, z, hiresViewDistance, lowresViewDistance, cameraDistance = 1500) {
 		if (!this.isLoaded) return;
 
-		for (let i = this.lowresTileManager.length - 1; i >= 0; i--) {
+		const highestLod = this.lowresTileManager.length - 1;
+		const maxGridX = lowresViewDistance <= 0 ? 0 : Math.ceil(lowresViewDistance / this.data.lowres.tileSize.x);
+		const maxGridZ = lowresViewDistance <= 0 ? 0 : Math.ceil(lowresViewDistance / this.data.lowres.tileSize.z);
+		const worldRadius = Math.max(lowresViewDistance, cameraDistance * 1.5);
+
+		for (let i = highestLod; i >= 0; i--) {
 			const lod = i + 1;
 			const scale = Math.pow(this.data.lowres.lodFactor, lod - 1);
-			const lowresX = Math.floor(x / (this.data.lowres.tileSize.x * scale));
-			const lowresZ = Math.floor(z / (this.data.lowres.tileSize.z * scale));
-			const lowresViewX = lowresViewDistance <= 0 ? 0 : Math.ceil(lowresViewDistance / this.data.lowres.tileSize.x);
-			const lowresViewZ = lowresViewDistance <= 0 ? 0 : Math.ceil(lowresViewDistance / this.data.lowres.tileSize.z);
+			const cellX = this.data.lowres.tileSize.x * scale;
+			const cellZ = this.data.lowres.tileSize.z * scale;
+			const lowresX = Math.floor(x / cellX);
+			const lowresZ = Math.floor(z / cellZ);
+			const lodHidden = (i < highestLod) && (cameraDistance >= 1000 * Math.pow(this.data.lowres.lodFactor, i + 1));
+			const lowresViewX = (lowresViewDistance <= 0 || lodHidden) ? 0 : Math.min(maxGridX, Math.ceil(worldRadius / cellX));
+			const lowresViewZ = (lowresViewDistance <= 0 || lodHidden) ? 0 : Math.min(maxGridZ, Math.ceil(worldRadius / cellZ));
 			this.lowresTileManager[i].loadAroundTile(lowresX, lowresZ, lowresViewX, lowresViewZ);
 		}
 
@@ -256,7 +308,15 @@ export class Map {
 		const hiresZ = Math.floor((z - this.data.hires.translate.z) / this.data.hires.tileSize.z);
 		const hiresViewX = hiresViewDistance <= 0 ? 0 : Math.ceil(hiresViewDistance / this.data.hires.tileSize.x);
 		const hiresViewZ = hiresViewDistance <= 0 ? 0 : Math.ceil(hiresViewDistance / this.data.hires.tileSize.z);
-		this.hiresTileManager.loadAroundTile(hiresX, hiresZ, hiresViewX, hiresViewZ);
+		if (hiresViewX <= 0 || hiresViewZ <= 0) {
+			this._pendingHiresArea = null;
+			this.hiresTileManager.loadAroundTile(hiresX, hiresZ, 0, 0);
+		} else if (this.hiresLoaded) {
+			this.hiresTileManager.loadAroundTile(hiresX, hiresZ, hiresViewX, hiresViewZ);
+		} else {
+			this._pendingHiresArea = { x: hiresX, z: hiresZ, vx: hiresViewX, vz: hiresViewZ };
+			this.ensureHiresLoaded();
+		}
 	}
 
     /**
@@ -406,6 +466,12 @@ export class Map {
 	}
 
 	unload() {
+		this._unloadGeneration = (this._unloadGeneration || 0) + 1;
+		this.hiresLoaded = false;
+		this.hiresLoadingPromise = null;
+		this._pendingHiresArea = null;
+		this._hiresParams = null;
+
 		if (this.hiresTileManager) this.hiresTileManager.unload();
 		this.hiresTileManager = null;
 

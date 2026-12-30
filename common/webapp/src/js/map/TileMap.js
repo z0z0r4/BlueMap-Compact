@@ -48,8 +48,8 @@ export class TileMap {
 
         this.texture = new Texture(this.canvas);
         this.texture.generateMipmaps = false;
-        this.texture.magFilter = LinearFilter;
-        this.texture.minFilter = LinearFilter;
+        this.texture.magFilter = NearestFilter;
+        this.texture.minFilter = NearestFilter;
         this.texture.wrapS = ClampToEdgeWrapping;
         this.texture.wrapT = ClampToEdgeWrapping;
         this.texture.flipY = false;

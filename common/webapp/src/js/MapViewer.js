@@ -71,6 +71,24 @@ export class MapViewer {
 						translate: new Vector2(),
 						pos: new Vector2(),
 					}
+				},
+				lowres1TileMap: {
+					value: {
+						map: null,
+						size: 0,
+						scale: new Vector2(500, 500),
+						translate: new Vector2(),
+						pos: new Vector2(),
+					}
+				},
+				lowres2TileMap: {
+					value: {
+						map: null,
+						size: 0,
+						scale: new Vector2(2500, 2500),
+						translate: new Vector2(),
+						pos: new Vector2(),
+					}
 				}
 			},
 			superSampling: 1,
@@ -124,6 +142,14 @@ export class MapViewer {
 		this.lastRedrawChange = 0;
 		events.addEventListener("bluemapCameraMoved", this.redraw)
 		events.addEventListener("bluemapTileLoaded", this.redraw)
+		events.addEventListener("bluemapHiresTexturesLoaded", event => {
+			if (event.detail?.map === this.map && Array.isArray(event.detail.textures)) {
+				for (let texture of event.detail.textures) {
+					this.renderer.initTexture(texture);
+				}
+				this.redraw();
+			}
+		});
 
 		// initialize
 		this.initializeRootElement();
@@ -350,6 +376,27 @@ export class MapViewer {
 				this.map.data.hires.translate.z - sZ
 			);
 
+			const lodCount = this.map.lowresTileManager.length;
+			const lodFactor = this.map.data.lowres.lodFactor;
+			const lr0Visible = lodCount > 0 && (0 === lodCount - 1 || this.controlsManager.distance < 1000 * Math.pow(lodFactor, 1));
+			if (lr0Visible && this.map.lowresTileManager[0]) {
+				this.data.uniforms.lowres1TileMap.value.size = TileManager.tileMapSize;
+				this.data.uniforms.lowres1TileMap.value.pos.copy(this.map.lowresTileManager[0].centerTile);
+				this.data.uniforms.lowres1TileMap.value.translate.set(0.5 - sX, 0.5 - sZ);
+			} else {
+				this.data.uniforms.lowres1TileMap.value.size = 0;
+			}
+
+			const lr1Visible = lodCount > 1 && (1 === lodCount - 1 || this.controlsManager.distance < 1000 * Math.pow(lodFactor, 2));
+			if (lr1Visible && this.map.lowresTileManager[1]) {
+				const s1 = lodFactor;
+				this.data.uniforms.lowres2TileMap.value.size = TileManager.tileMapSize;
+				this.data.uniforms.lowres2TileMap.value.pos.copy(this.map.lowresTileManager[1].centerTile);
+				this.data.uniforms.lowres2TileMap.value.translate.set(0.5 * s1 - sX, 0.5 * s1 - sZ);
+			} else {
+				this.data.uniforms.lowres2TileMap.value.size = 0;
+			}
+
 			// prepare camera for lowres
 			const cameraFar = this.camera.far;
 			if (this.controlsManager.distance < 1000) {
@@ -425,6 +472,23 @@ export class MapViewer {
 					this.data.uniforms.hiresTileMap.value.scale.set(map.data.hires.tileSize.x, map.data.hires.tileSize.z);
 					this.data.uniforms.hiresTileMap.value.translate.set(map.data.hires.translate.x, map.data.hires.translate.z);
 
+					if (map.lowresTileManager[0]) {
+						this.data.uniforms.lowres1TileMap.value.map = map.lowresTileManager[0].tileMap.texture;
+						this.data.uniforms.lowres1TileMap.value.scale.set(map.data.lowres.tileSize.x, map.data.lowres.tileSize.z);
+					} else {
+						this.data.uniforms.lowres1TileMap.value.map = map.hiresTileManager.tileMap.texture;
+						this.data.uniforms.lowres1TileMap.value.size = 0;
+					}
+
+					if (map.lowresTileManager[1]) {
+						const s1 = map.data.lowres.lodFactor;
+						this.data.uniforms.lowres2TileMap.value.map = map.lowresTileManager[1].tileMap.texture;
+						this.data.uniforms.lowres2TileMap.value.scale.set(map.data.lowres.tileSize.x * s1, map.data.lowres.tileSize.z * s1);
+					} else {
+						this.data.uniforms.lowres2TileMap.value.map = map.hiresTileManager.tileMap.texture;
+						this.data.uniforms.lowres2TileMap.value.size = 0;
+					}
+
 					setTimeout(this.updateLoadedMapArea);
 
 					this.data.mapState = "loaded";
@@ -460,10 +524,11 @@ export class MapViewer {
 
 	updateLoadedMapArea = () => {
 		if (!this.map) return;
-		if (this.controlsManager.distance < 1000) {
-			this.map.loadMapArea(this.data.loadedCenter.x, this.data.loadedCenter.y, this.data.loadedHiresViewDistance, this.data.loadedLowresViewDistance);
+		const dist = this.controlsManager.distance;
+		if (dist < 1000) {
+			this.map.loadMapArea(this.data.loadedCenter.x, this.data.loadedCenter.y, this.data.loadedHiresViewDistance, this.data.loadedLowresViewDistance, dist);
 		} else {
-			this.map.loadMapArea(this.data.loadedCenter.x, this.data.loadedCenter.y, 0, this.data.loadedLowresViewDistance);
+			this.map.loadMapArea(this.data.loadedCenter.x, this.data.loadedCenter.y, 0, this.data.loadedLowresViewDistance, dist);
 		}
 	}
 
