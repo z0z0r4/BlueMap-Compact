@@ -74,4 +74,9 @@ public class BoxMask implements Mask {
         return test(minX, min.getY(), minZ, maxX, max.getY(), maxZ) == Tristate.UNDEFINED;
     }
 
+    @Override public int boundMinX() { return min.getX(); }
+    @Override public int boundMinZ() { return min.getZ(); }
+    @Override public int boundMaxX() { return max.getX(); }
+    @Override public int boundMaxZ() { return max.getZ(); }
+
 }

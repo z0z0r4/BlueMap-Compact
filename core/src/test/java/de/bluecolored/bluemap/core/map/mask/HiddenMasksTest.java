@@ -89,8 +89,10 @@ public class HiddenMasksTest {
             @Override public float getAmbientLight() { return 0f; }
             @Override public boolean isSaveHiresLayer() { return true; }
             @Override public boolean isRenderTopOnly() { return false; }
+            @Override public Mask getHiresMask() { return smallRenderMask; }
+            @Override public Mask getLowresMask() { return Mask.ALL; }
             @Override public Mask getHiddenMask() { return hidden; }
-            @Override public Mask getRenderMask() { return Mask.andNot(smallRenderMask, hidden); }
+            @Override public Mask getRenderMask() { return hidden.inverted(); }
         };
 
         Grid tileGrid = new Grid(128, 2);

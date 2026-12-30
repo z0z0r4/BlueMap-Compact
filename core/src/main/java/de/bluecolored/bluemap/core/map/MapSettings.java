@@ -37,10 +37,6 @@ public interface MapSettings extends RenderSettings {
 
     String getVoidColor();
 
-    long getMinInhabitedTime();
-
-    int getMinInhabitedTimeRadius();
-
     int getHiresTileSize();
 
     int getLowresTileSize();
@@ -61,29 +57,9 @@ public interface MapSettings extends RenderSettings {
 
     boolean isCheckForRemovedRegions();
 
-    default boolean isActivityMaskEnabled() {
-        return false;
-    }
-
-    default long getActivityMinInhabitedTime() {
-        return 6000L;
-    }
-
-    default int getActivityRadius() {
-        return 128;
-    }
-
-    /**
-     * When true, tiles excluded by ANY mask (render-mask, min-inhabited-time, or activity-mask)
-     * still render 2D top-only lowres terrain instead of becoming blank void.
-     */
-    default boolean isLowresFillMasked() {
-        return false;
-    }
-
     @Override
     default boolean isSaveHiresLayer() {
-        return isEnableHires();
+        return isEnableHires() && (!isRenderTopOnly());
     }
 
     @Override

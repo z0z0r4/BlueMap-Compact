@@ -25,6 +25,8 @@ public class LowresFillMaskedTest {
             @Override public boolean isIgnoreMissingLightData() { return false; }
             @Override public boolean isSaveHiresLayer() { return true; }
             @Override public boolean isRenderTopOnly() { return false; }
+            @Override public Mask getHiresMask() { return Mask.NONE; }
+            @Override public Mask getLowresMask() { return Mask.ALL; }
             @Override public Mask getRenderMask() { return Mask.NONE; }
             @Override public boolean isInsideRenderBoundaries(Vector2i tile, Grid tileGrid, boolean allowPartially) { return false; }
             @Override public boolean isInsideRenderBoundaries(int x, int z) { return false; }

@@ -31,24 +31,46 @@ import de.bluecolored.bluemap.core.util.Key;
 import de.bluecolored.bluemap.core.util.Keyed;
 import de.bluecolored.bluemap.core.util.Registry;
 import lombok.Getter;
+import org.jetbrains.annotations.Nullable;
 import org.spongepowered.configurate.objectmapping.ConfigSerializable;
+
+import java.util.Locale;
 
 @SuppressWarnings("FieldMayBeFinal")
 @ConfigSerializable
 public abstract class MaskConfig {
 
     private String type = MaskType.BOX.getKey().getFormatted();
-    @Getter private boolean subtract = false;
+    @Getter private @Nullable String op = null;
+    @Getter private @Nullable Boolean subtract = null;
 
     public MaskType getMaskType() throws ConfigurationException {
         return parseKey(MaskType.REGISTRY, type, "mask-type");
+    }
+
+    public CombinedMask.Op resolveOp() throws ConfigurationException {
+        if (op != null && !op.isBlank()) {
+            CombinedMask.Op parsed = switch (op.trim().toLowerCase(Locale.ROOT)) {
+                case "or", "add", "union" -> CombinedMask.Op.OR;
+                case "and", "intersect", "clip" -> CombinedMask.Op.AND;
+                case "not", "subtract", "exclude" -> CombinedMask.Op.NOT;
+                default -> throw new ConfigurationException(
+                        "Invalid mask op '" + op + "'! Expected 'or', 'and', or 'not'."
+                );
+            };
+            if (Boolean.TRUE.equals(subtract) && parsed != CombinedMask.Op.NOT) {
+                throw new ConfigurationException("Conflicting mask 'op: " + op + "' and 'subtract: true'!");
+            }
+            return parsed;
+        }
+        return Boolean.TRUE.equals(subtract) ? CombinedMask.Op.NOT : CombinedMask.Op.OR;
     }
 
     public abstract Mask createMask() throws ConfigurationException;
 
     public void addTo(CombinedMask combinedMask) throws ConfigurationException {
         Mask mask = createMask();
-        combinedMask.add(mask, !subtract);
+        combinedMask.add(mask, resolveOp());
     }
 
     static <T extends Keyed> T parseKey(Registry<T> registry, String key, String typeName) throws ConfigurationException {

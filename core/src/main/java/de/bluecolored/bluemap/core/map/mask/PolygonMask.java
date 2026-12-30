@@ -31,11 +31,43 @@ import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 
 @Getter
-@RequiredArgsConstructor
 public class PolygonMask implements Mask {
 
     private final Shape shape;
     private final int minY, maxY;
+    private final int bMinX, bMinZ, bMaxX, bMaxZ;
+
+    public PolygonMask(Shape shape, int minY, int maxY) {
+        this.shape = shape;
+        this.minY = minY;
+        this.maxY = maxY;
+        Vector2d[] pts = shape.getPoints();
+        if (pts.length == 0) {
+            this.bMinX = 1;
+            this.bMinZ = 1;
+            this.bMaxX = 0;
+            this.bMaxZ = 0;
+        } else {
+            double minX = Double.POSITIVE_INFINITY, maxX = Double.NEGATIVE_INFINITY;
+            double minZ = Double.POSITIVE_INFINITY, maxZ = Double.NEGATIVE_INFINITY;
+            for (Vector2d p : pts) {
+                if (p.getX() < minX) minX = p.getX();
+                if (p.getX() > maxX) maxX = p.getX();
+                if (p.getY() < minZ) minZ = p.getY();
+                if (p.getY() > maxZ) maxZ = p.getY();
+            }
+            this.bMinX = clampToInt(Math.floor(minX));
+            this.bMaxX = clampToInt(Math.ceil(maxX));
+            this.bMinZ = clampToInt(Math.floor(minZ));
+            this.bMaxZ = clampToInt(Math.ceil(maxZ));
+        }
+    }
+
+    private static int clampToInt(double v) {
+        if (v <= Integer.MIN_VALUE) return Integer.MIN_VALUE;
+        if (v >= Integer.MAX_VALUE) return Integer.MAX_VALUE;
+        return (int) v;
+    }
 
     @Override
     public boolean test(int x, int y, int z) {
@@ -96,6 +128,11 @@ public class PolygonMask implements Mask {
     public boolean isEdge(int minX, int minZ, int maxX, int maxZ) {
         return testXZ(minX, minZ, maxX, maxZ) == Tristate.UNDEFINED;
     }
+
+    @Override public int boundMinX() { return bMinX; }
+    @Override public int boundMinZ() { return bMinZ; }
+    @Override public int boundMaxX() { return bMaxX; }
+    @Override public int boundMaxZ() { return bMaxZ; }
 
     private static boolean linesCollide(
             double xA1, double yA1, double xA2, double yA2,

@@ -44,6 +44,18 @@ public interface Mask {
         public boolean isEdge(int minX, int minZ, int maxX, int maxZ) {
             return false;
         }
+
+        @Override
+        public int boundMinX() { return 1; }
+
+        @Override
+        public int boundMinZ() { return 1; }
+
+        @Override
+        public int boundMaxX() { return 0; }
+
+        @Override
+        public int boundMaxZ() { return 0; }
     };
 
     Mask ALL = NONE.inverted();
@@ -80,6 +92,11 @@ public interface Mask {
             int minX, int minZ,
             int maxX, int maxZ
     );
+
+    default int boundMinX() { return Integer.MIN_VALUE; }
+    default int boundMinZ() { return Integer.MIN_VALUE; }
+    default int boundMaxX() { return Integer.MAX_VALUE; }
+    default int boundMaxZ() { return Integer.MAX_VALUE; }
 
     /**
      * Returns a mask-instance for the given area. The returned mask is only guaranteed to be equal to this mask in the
@@ -130,38 +147,58 @@ public interface Mask {
         if (hidden == NONE) return base;
         if (hidden == ALL || base == NONE) return NONE;
         if (base == ALL) return hidden.inverted();
-        return new Mask() {
-            @Override
-            public boolean test(int x, int y, int z) {
-                return !hidden.test(x, y, z) && base.test(x, y, z);
-            }
+        return new AndNotMask(base, hidden);
+    }
 
-            @Override
-            public Tristate test(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
-                Tristate h = hidden.test(minX, minY, minZ, maxX, maxY, maxZ);
-                if (h == Tristate.TRUE) return Tristate.FALSE;
-                Tristate b = base.test(minX, minY, minZ, maxX, maxY, maxZ);
-                if (h == Tristate.FALSE) return b;
-                if (b == Tristate.FALSE) return Tristate.FALSE;
-                return Tristate.UNDEFINED;
-            }
+    /**
+     * Returns a mask matching coordinates inside {@code first} OR {@code second}.
+     */
+    static Mask or(Mask first, Mask second) {
+        if (first == NONE) return second;
+        if (second == NONE) return first;
+        if (first == ALL || second == ALL) return ALL;
+        CombinedMask cm = new CombinedMask();
+        cm.add(first, CombinedMask.Op.OR);
+        cm.add(second, CombinedMask.Op.OR);
+        return cm;
+    }
 
-            @Override
-            public boolean isEdge(int minX, int minZ, int maxX, int maxZ) {
-                return base.isEdge(minX, minZ, maxX, maxZ) || hidden.isEdge(minX, minZ, maxX, maxZ);
-            }
+    record AndNotMask(Mask base, Mask hidden) implements Mask {
+        @Override
+        public boolean test(int x, int y, int z) {
+            return !hidden.test(x, y, z) && base.test(x, y, z);
+        }
 
-            @Override
-            public Mask submask(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
-                Tristate t = test(minX, minY, minZ, maxX, maxY, maxZ);
-                if (t == Tristate.TRUE) return ALL;
-                if (t == Tristate.FALSE) return NONE;
-                return Mask.andNot(
-                        base.submask(minX, minY, minZ, maxX, maxY, maxZ),
-                        hidden.submask(minX, minY, minZ, maxX, maxY, maxZ)
-                );
-            }
-        };
+        @Override
+        public Tristate test(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+            Tristate h = hidden.test(minX, minY, minZ, maxX, maxY, maxZ);
+            if (h == Tristate.TRUE) return Tristate.FALSE;
+            Tristate b = base.test(minX, minY, minZ, maxX, maxY, maxZ);
+            if (h == Tristate.FALSE) return b;
+            if (b == Tristate.FALSE) return Tristate.FALSE;
+            return Tristate.UNDEFINED;
+        }
+
+        @Override
+        public boolean isEdge(int minX, int minZ, int maxX, int maxZ) {
+            return base.isEdge(minX, minZ, maxX, maxZ) || hidden.isEdge(minX, minZ, maxX, maxZ);
+        }
+
+        @Override
+        public Mask submask(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+            Tristate t = test(minX, minY, minZ, maxX, maxY, maxZ);
+            if (t == Tristate.TRUE) return ALL;
+            if (t == Tristate.FALSE) return NONE;
+            return Mask.andNot(
+                    base.submask(minX, minY, minZ, maxX, maxY, maxZ),
+                    hidden.submask(minX, minY, minZ, maxX, maxY, maxZ)
+            );
+        }
+
+        @Override public int boundMinX() { return base.boundMinX(); }
+        @Override public int boundMinZ() { return base.boundMinZ(); }
+        @Override public int boundMaxX() { return base.boundMaxX(); }
+        @Override public int boundMaxZ() { return base.boundMaxZ(); }
     }
 
 }

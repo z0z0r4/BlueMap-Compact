@@ -32,6 +32,8 @@ import lombok.RequiredArgsConstructor;
 
 public interface MaskType extends Keyed {
 
+    MaskType ALL = new Impl(Key.bluemap("all"), AllMaskConfig.class);
+    MaskType ACTIVITY = new Impl(Key.bluemap("activity"), ActivityMaskConfig.class);
     MaskType BOX = new Impl(Key.bluemap("box"), BoxMaskConfig.class);
     MaskType CIRCLE = new Impl(Key.bluemap("circle"), CircleMaskConfig.class);
     MaskType ELLIPSE = new Impl(Key.bluemap("ellipse"), EllipseMaskConfig.class);
@@ -39,6 +41,8 @@ public interface MaskType extends Keyed {
     MaskType BLUR = new Impl(Key.bluemap("blur"), BlurMaskConfig.class);
 
     Registry<MaskType> REGISTRY = new Registry<>(
+            ALL,
+            ACTIVITY,
             BOX,
             CIRCLE,
             ELLIPSE,

@@ -2,6 +2,7 @@ package de.bluecolored.bluemap.core.map;
 
 import com.flowpowered.math.vector.Vector2i;
 import de.bluecolored.bluemap.core.logger.Logger;
+import de.bluecolored.bluemap.core.map.mask.ActivityMask;
 import de.bluecolored.bluemap.core.map.mask.Mask;
 import de.bluecolored.bluemap.core.storage.ItemStorage;
 import de.bluecolored.bluemap.core.storage.compression.CompressedInputStream;
@@ -283,6 +284,10 @@ public class ActivityMaskScanner {
             this.activeHiresTileBitmap = activeHiresTileBitmap;
         }
 
+        public RegionBitmap getPopulatedHiresTiles() {
+            return populatedHiresTiles;
+        }
+
         public List<Vector2i> sampleHiresTiles(int maxCount, boolean preferActive) {
             RegionBitmap source = (preferActive && activeHiresTiles > 0) ? activeHiresTileBitmap : populatedHiresTiles;
             List<Vector2i> all = new ArrayList<>((int) Math.min(source.count(), 1_000_000));
@@ -498,17 +503,123 @@ public class ActivityMaskScanner {
         ) != Tristate.FALSE;
     }
 
+    @FunctionalInterface
+    public interface SeedCacheResolver {
+        @Nullable ItemStorage resolve(String cacheFileName);
+    }
+
+    public RegionBitmap getSeedBitmap() {
+        return seedBitmap;
+    }
+
+    public RegionBitmap getActiveBitmap() {
+        return activeBitmap;
+    }
+
+    /**
+     * Binds all {@link ActivityMask} instances in a single {@code .mca} pass (reusing {@code rstate/activity-seeds*.dat}
+     * caches per unique {@code minInhabitedTime} threshold). When {@code readOnlyCache} is true (e.g. {@code --dry-run}),
+     * existing caches are read but never modified on disk.
+     */
+    public static void bindActivityMasks(
+            World world,
+            @Nullable Mask scanBoundsMask,
+            List<ActivityMask> masks,
+            int threadCount,
+            @Nullable SeedCacheResolver cacheResolver,
+            boolean readOnlyCache,
+            @Nullable ProgressListener progressListener
+    ) {
+        if (masks.isEmpty()) return;
+        if (!(world instanceof MCAWorld mcaWorld)) {
+            Logger.global.logWarning("Activity mask is only supported for MCA worlds; skipping.");
+            for (ActivityMask m : masks) m.bind(new RegionBitmap());
+            return;
+        }
+        bindActivityMasks(mcaWorld.getDimensionFolder(), scanBoundsMask, masks, threadCount, cacheResolver, readOnlyCache, progressListener);
+    }
+
+    public static void bindActivityMasks(
+            Path dimDir,
+            @Nullable Mask scanBoundsMask,
+            List<ActivityMask> masks,
+            int threadCount,
+            @Nullable SeedCacheResolver cacheResolver,
+            boolean readOnlyCache,
+            @Nullable ProgressListener progressListener
+    ) {
+        if (masks.isEmpty()) return;
+
+        // Group masks by unique minInhabitedTime (preserving insertion order so first uses activity-seeds.dat!)
+        Map<Long, List<ActivityMask>> byThreshold = new java.util.LinkedHashMap<>();
+        int maxRadius = 0;
+        for (ActivityMask m : masks) {
+            byThreshold.computeIfAbsent(m.getMinInhabitedTime(), _ -> new ArrayList<>()).add(m);
+            if (m.getRadius() > maxRadius) maxRadius = m.getRadius();
+        }
+
+        if (byThreshold.size() == 1) {
+            Map.Entry<Long, List<ActivityMask>> entry = byThreshold.entrySet().iterator().next();
+            long threshold = entry.getKey();
+            List<ActivityMask> group = entry.getValue();
+            ItemStorage cache = cacheResolver != null ? cacheResolver.resolve("activity-seeds.dat") : null;
+            ActivityMaskScanner scanned = scanDirInternal(
+                    dimDir, scanBoundsMask, threshold, maxRadius, threadCount, cache, readOnlyCache, progressListener
+            );
+            RegionBitmap seeds = scanned.getSeedBitmap();
+            Map<Integer, RegionBitmap> dilatedByRadius = new HashMap<>();
+            dilatedByRadius.put(maxRadius, scanned.getActiveBitmap());
+            for (ActivityMask m : group) {
+                RegionBitmap active = dilatedByRadius.computeIfAbsent(
+                        m.getRadius(), r -> dilateEuclidean(seeds, r)
+                );
+                m.bind(active);
+            }
+            return;
+        }
+
+        // Multiple distinct minInhabitedTime thresholds: scan each unique threshold (typically 2) sharing progress
+        int idx = 0;
+        int numGroups = byThreshold.size();
+        for (Map.Entry<Long, List<ActivityMask>> entry : byThreshold.entrySet()) {
+            long threshold = entry.getKey();
+            List<ActivityMask> group = entry.getValue();
+            int groupMaxRadius = 0;
+            for (ActivityMask m : group) {
+                if (m.getRadius() > groupMaxRadius) groupMaxRadius = m.getRadius();
+            }
+            String cacheName = (idx == 0) ? "activity-seeds.dat" : ("activity-seeds-" + threshold + ".dat");
+            ItemStorage cache = cacheResolver != null ? cacheResolver.resolve(cacheName) : null;
+            final int gIdx = idx;
+            ProgressListener subProgress = progressListener == null ? null : (done, total) ->
+                    progressListener.onProgress(gIdx * total + done, numGroups * Math.max(1, total));
+            ActivityMaskScanner scanned = scanDirInternal(
+                    dimDir, scanBoundsMask, threshold, groupMaxRadius, threadCount, cache, readOnlyCache, subProgress
+            );
+            RegionBitmap seeds = scanned.getSeedBitmap();
+            Map<Integer, RegionBitmap> dilatedByRadius = new HashMap<>();
+            dilatedByRadius.put(groupMaxRadius, scanned.getActiveBitmap());
+            for (ActivityMask m : group) {
+                RegionBitmap active = dilatedByRadius.computeIfAbsent(
+                        m.getRadius(), r -> dilateEuclidean(seeds, r)
+                );
+                m.bind(active);
+            }
+            idx++;
+        }
+    }
+
     public static ActivityMaskScanner scan(World world, long minInhabitedTime, int radiusBlocks) {
         int threads = Math.max(1, Runtime.getRuntime().availableProcessors() / 2);
-        return scan(world, null, minInhabitedTime, radiusBlocks, threads, null, null);
+        return scanInternal(world, null, minInhabitedTime, radiusBlocks, threads, null, false, null);
     }
 
     public static ActivityMaskScanner scan(World world, long minInhabitedTime, int radiusBlocks, int threadCount) {
-        return scan(world, null, minInhabitedTime, radiusBlocks, threadCount, null, null);
+        return scanInternal(world, null, minInhabitedTime, radiusBlocks, threadCount, null, false, null);
     }
 
     public static ActivityMaskScanner scan(World world, @Nullable Mask renderMask, long minInhabitedTime, int radiusBlocks, int threadCount) {
-        return scan(world, renderMask, minInhabitedTime, radiusBlocks, threadCount, null, null);
+        return scanInternal(world, renderMask, minInhabitedTime, radiusBlocks, threadCount, null, false, null);
     }
 
     public static ActivityMaskScanner scan(
@@ -520,14 +631,41 @@ public class ActivityMaskScanner {
             @Nullable ItemStorage seedCacheStorage,
             @Nullable ProgressListener progressListener
     ) {
+        return scanInternal(world, renderMask, minInhabitedTime, radiusBlocks, threadCount, seedCacheStorage, false, progressListener);
+    }
+
+    private static ActivityMaskScanner scanInternal(
+            World world,
+            @Nullable Mask renderMask,
+            long minInhabitedTime,
+            int radiusBlocks,
+            int threadCount,
+            @Nullable ItemStorage seedCacheStorage,
+            boolean readOnlyCache,
+            @Nullable ProgressListener progressListener
+    ) {
         if (!(world instanceof MCAWorld mcaWorld)) {
             Logger.global.logWarning("Activity mask is only supported for MCA worlds; skipping.");
             return new ActivityMaskScanner(new RegionBitmap(), new RegionBitmap(), radiusBlocks);
         }
+        return scanDirInternal(
+                mcaWorld.getDimensionFolder(), renderMask, minInhabitedTime, radiusBlocks,
+                threadCount, seedCacheStorage, readOnlyCache, progressListener
+        );
+    }
 
+    private static ActivityMaskScanner scanDirInternal(
+            Path dimDir,
+            @Nullable Mask renderMask,
+            long minInhabitedTime,
+            int radiusBlocks,
+            int threadCount,
+            @Nullable ItemStorage seedCacheStorage,
+            boolean readOnlyCache,
+            @Nullable ProgressListener progressListener
+    ) {
         long t0 = System.nanoTime();
         long nowMs = System.currentTimeMillis();
-        Path dimDir = mcaWorld.getDimensionFolder();
         int threads = Math.max(1, threadCount);
         int expandBlocks = Math.max(0, radiusBlocks);
 
@@ -679,7 +817,7 @@ public class ActivityMaskScanner {
         }
 
         // Preserve still-existing regions outside the current renderMask so expanding renderMask reuses them
-        if (seedCacheStorage != null) {
+        if (seedCacheStorage != null && !readOnlyCache) {
             for (Map.Entry<Long, CachedRegionSeeds> e : prevCache.entrySet()) {
                 Long rk = e.getKey();
                 if (!nextCache.containsKey(rk) && (regByKey.containsKey(rk) || poiByKey.containsKey(rk))) {
@@ -768,6 +906,26 @@ public class ActivityMaskScanner {
             int threadCount,
             @Nullable ProgressListener progressListener
     ) {
+        return scanForEstimate(
+                dimDir, tileGrid, chunkGrid, renderMask, lowresTileSize, lodCount, lodFactor,
+                minInhabitedTime, radiusBlocks, threadCount, List.of(), progressListener
+        );
+    }
+
+    public static ActivityScanReport scanForEstimate(
+            Path dimDir,
+            Grid tileGrid,
+            Grid chunkGrid,
+            @Nullable Mask renderMask,
+            int lowresTileSize,
+            int lodCount,
+            int lodFactor,
+            long minInhabitedTime,
+            int radiusBlocks,
+            int threadCount,
+            List<ActivityMask> customActivityMasks,
+            @Nullable ProgressListener progressListener
+    ) {
         int threads = Math.max(1, threadCount);
         long t0 = System.nanoTime();
 
@@ -778,6 +936,13 @@ public class ActivityMaskScanner {
         RegionBitmap[] inhabPrev = new RegionBitmap[PREVIEW_THRESHOLDS.length];
         for (int i = 0; i < inhabPrev.length; i++) inhabPrev[i] = new RegionBitmap();
 
+        long[] customThresholds = customActivityMasks.stream()
+                .mapToLong(ActivityMask::getMinInhabitedTime)
+                .distinct()
+                .toArray();
+        RegionBitmap[] inhabCustom = new RegionBitmap[customThresholds.length];
+        for (int i = 0; i < customThresholds.length; i++) inhabCustom[i] = new RegionBitmap();
+
         AtomicLong inhabCount = new AtomicLong();
         AtomicLong poiCount = new AtomicLong();
         AtomicLong beCount = new AtomicLong();
@@ -785,6 +950,9 @@ public class ActivityMaskScanner {
         int expandBlocks = Math.max(0, radiusBlocks);
         for (int r : PREVIEW_RADII) {
             if (r > expandBlocks) expandBlocks = r;
+        }
+        for (ActivityMask am : customActivityMasks) {
+            if (am.getRadius() > expandBlocks) expandBlocks = am.getRadius();
         }
 
         Map<Long, Path> poiByKey = indexRegionFiles(dimDir.resolve("poi"));
@@ -831,6 +999,7 @@ public class ActivityMaskScanner {
                     long[] localBe = new long[16];
                     long[] localInhabCfg = new long[16];
                     long[][] localInhabPrev = new long[PREVIEW_THRESHOLDS.length][16];
+                    long[][] localInhabCustom = new long[customThresholds.length][16];
 
                     while (!Thread.currentThread().isInterrupted()) {
                         int idx = cursor.getAndIncrement();
@@ -857,6 +1026,7 @@ public class ActivityMaskScanner {
                             Arrays.fill(localBe, 0L);
                             Arrays.fill(localInhabCfg, 0L);
                             for (long[] arr : localInhabPrev) Arrays.fill(arr, 0L);
+                            for (long[] arr : localInhabCustom) Arrays.fill(arr, 0L);
                             int[] counts = new int[2]; // [0]=inhab, [1]=be
 
                             scanner.scanWorldRegionFile(regFile, (lx, lz, res) -> {
@@ -873,6 +1043,11 @@ public class ActivityMaskScanner {
                                             RegionBitmap.setLocal(localInhabPrev[ti], lx, lz);
                                         }
                                     }
+                                    for (int ci = 0; ci < customThresholds.length; ci++) {
+                                        if (it >= customThresholds[ci]) {
+                                            RegionBitmap.setLocal(localInhabCustom[ci], lx, lz);
+                                        }
+                                    }
                                 }
                                 if (res.hasPlayerBe) {
                                     RegionBitmap.setLocal(localBe, lx, lz);
@@ -885,6 +1060,9 @@ public class ActivityMaskScanner {
                             beSeeds.orRegion(rx, rz, localBe);
                             for (int ti = 0; ti < PREVIEW_THRESHOLDS.length; ti++) {
                                 inhabPrev[ti].orRegion(rx, rz, localInhabPrev[ti]);
+                            }
+                            for (int ci = 0; ci < customThresholds.length; ci++) {
+                                inhabCustom[ci].orRegion(rx, rz, localInhabCustom[ci]);
                             }
                             if (counts[0] > 0) inhabCount.addAndGet(counts[0]);
                             if (counts[1] > 0) beCount.addAndGet(counts[1]);
@@ -899,6 +1077,25 @@ public class ActivityMaskScanner {
             };
 
             runPoolWorkers(poolSize, worker);
+        }
+
+        // Bind any custom ActivityMask instances from the map configuration using the exact same scan pass
+        if (!customActivityMasks.isEmpty()) {
+            Map<Long, RegionBitmap> customSeedsByThreshold = new HashMap<>();
+            for (int ci = 0; ci < customThresholds.length; ci++) {
+                RegionBitmap cSeeds = new RegionBitmap();
+                cSeeds.mergeFrom(inhabCustom[ci]);
+                cSeeds.mergeFrom(poiSeeds);
+                cSeeds.mergeFrom(beSeeds);
+                customSeedsByThreshold.put(customThresholds[ci], cSeeds);
+            }
+            Map<String, RegionBitmap> dilatedCache = new HashMap<>();
+            for (ActivityMask am : customActivityMasks) {
+                String key = am.getMinInhabitedTime() + ":" + am.getRadius();
+                RegionBitmap dil = dilatedCache.computeIfAbsent(key, _ ->
+                        dilateEuclidean(customSeedsByThreshold.get(am.getMinInhabitedTime()), am.getRadius()));
+                am.bind(dil);
+            }
         }
 
         // Convert populated chunks -> full hires tile bitmap (respecting renderMask) and lowres tile counts

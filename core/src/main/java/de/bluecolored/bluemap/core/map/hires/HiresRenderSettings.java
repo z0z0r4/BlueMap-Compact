@@ -28,6 +28,8 @@ public final class HiresRenderSettings implements RenderSettings {
     @Override public boolean isSaveHiresLayer() { return delegate.isSaveHiresLayer(); }
     @Override public boolean isRenderTopOnly() { return delegate.isRenderTopOnly(); }
     @Override public Mask getRenderMask() { return delegate.getRenderMask(); }
+    @Override public Mask getHiresMask() { return delegate.getHiresMask(); }
+    @Override public Mask getLowresMask() { return delegate.getLowresMask(); }
     @Override public Mask getHiddenMask() { return delegate.getHiddenMask(); }
     @Override public boolean isInsideRenderBoundaries(Vector2i cell, Grid grid, boolean allowPartially) {
         return delegate.isInsideRenderBoundaries(cell, grid, allowPartially);

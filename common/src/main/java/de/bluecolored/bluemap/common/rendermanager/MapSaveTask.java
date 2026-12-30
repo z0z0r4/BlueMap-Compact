@@ -51,7 +51,7 @@ public final class MapSaveTask implements MapRenderTask, SerializableRenderTask<
     public void doWork() {
         if (this.saved.compareAndSet(false, true)) {
             if (commitHiddenMasks) {
-                map.commitHiddenMaskState();
+                map.commitMaskStates();
             }
             map.save();
         }

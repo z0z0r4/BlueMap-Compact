@@ -1,16 +1,14 @@
 package de.bluecolored.bluemap.core.map.hires;
 
 import de.bluecolored.bluemap.core.map.mask.Mask;
-import de.bluecolored.bluemap.core.util.Grid;
-import com.flowpowered.math.vector.Vector2i;
+import org.jetbrains.annotations.Nullable;
 
 /**
- * Wrapper around RenderSettings that forces renderTopOnly=true, saveHiresLayer=false,
- * and allows rendering outside render-mask boundaries so lowres-fill-masked can fill
- * tiles excluded by ANY mask (render-mask, min-inhabited-time, or activity-mask).
+ * Wrapper around {@link RenderSettings} for 2D top-only lowres rendering ({@code lowres-mask AND !hidden-mask}).
  */
 public final class TopOnlyRenderSettings implements RenderSettings {
     private final RenderSettings delegate;
+    private volatile @Nullable Mask cachedEffectiveMask;
 
     public TopOnlyRenderSettings(RenderSettings delegate) {
         this.delegate = delegate;
@@ -26,9 +24,17 @@ public final class TopOnlyRenderSettings implements RenderSettings {
     @Override public boolean isCompactClientPipeline() { return delegate.isCompactClientPipeline(); }
     @Override public boolean isSaveHiresLayer() { return false; }
     @Override public boolean isRenderTopOnly() { return true; }
+    @Override public Mask getHiresMask() { return Mask.NONE; }
+    @Override public Mask getLowresMask() { return delegate.getLowresMask(); }
     @Override public Mask getHiddenMask() { return delegate.getHiddenMask(); }
-    @Override public Mask getRenderMask() {
-        Mask hidden = delegate.getHiddenMask();
-        return hidden == Mask.NONE ? Mask.ALL : hidden.inverted();
+
+    @Override
+    public Mask getRenderMask() {
+        Mask cached = this.cachedEffectiveMask;
+        if (cached == null) {
+            cached = Mask.andNot(delegate.getLowresMask(), delegate.getHiddenMask());
+            this.cachedEffectiveMask = cached;
+        }
+        return cached;
     }
 }

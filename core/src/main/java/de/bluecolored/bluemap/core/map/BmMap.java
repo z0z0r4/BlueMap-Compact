@@ -34,6 +34,7 @@ import de.bluecolored.bluemap.core.BlueMap;
 import de.bluecolored.bluemap.core.logger.Logger;
 import de.bluecolored.bluemap.core.map.hires.HiresModelManager;
 import de.bluecolored.bluemap.core.map.lowres.LowresTileManager;
+import de.bluecolored.bluemap.core.map.mask.ActivityMask;
 import de.bluecolored.bluemap.core.map.mask.HiddenMaskIO;
 import de.bluecolored.bluemap.core.map.mask.Mask;
 import de.bluecolored.bluemap.core.map.renderstate.MapChunkState;
@@ -56,18 +57,20 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.Writer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 
 @Getter
 public class BmMap {
 
     private static final long SAVE_DEBOUNCE_MILLIS = 15_000;
-    private static final String HIDDEN_MASKS_STATE_FILE = "hidden-masks.dat";
-    private static final String ACTIVITY_SEEDS_STATE_FILE = "activity-seeds.dat";
+    public static final String HIDDEN_MASKS_STATE_FILE = "hidden-masks.dat";
+    public static final String LOWRES_MASKS_STATE_FILE = "lowres-masks.dat";
 
     private static final Gson GSON = ResourcesGson.addAdapter(new GsonBuilder())
             .setFieldNamingPolicy(FieldNamingPolicy.IDENTITY)
@@ -91,9 +94,9 @@ public class BmMap {
     private final LowresTileManager lowresTileManager;
     @Getter(AccessLevel.NONE) private final int renderThreadCount;
     @Getter(AccessLevel.NONE) private final Object activityMaskLock = new Object();
-    @Getter(AccessLevel.NONE) private volatile @Nullable ActivityMaskScanner activityMask;
-    @Getter(AccessLevel.NONE) private volatile boolean activityMaskInitialized;
+    @Getter(AccessLevel.NONE) private volatile boolean masksBound;
     @Getter(AccessLevel.NONE) private volatile Mask deltaHiddenMask;
+    @Getter(AccessLevel.NONE) private volatile Mask deltaLowresMask;
 
     private final ConcurrentHashMap<String, MarkerSet> markerSets;
 
@@ -101,7 +104,7 @@ public class BmMap {
 
     @Getter(AccessLevel.NONE) private long renderTimeSumNanos;
     @Getter(AccessLevel.NONE) private long tilesRendered;
-    @Getter(AccessLevel.NONE) private @Nullable ScheduledFuture<?> scheduledSave;
+    @Getter(AccessLevel.NONE) private final AtomicBoolean debounceScheduled = new AtomicBoolean(false);
 
     public BmMap(String id, String name, World world, MapStorage storage, ResourcePack resourcePack, MapSettings settings) throws IOException, InterruptedException {
         this(id, name, world, storage, resourcePack, settings, Runtime.getRuntime().availableProcessors());
@@ -138,11 +141,11 @@ public class BmMap {
         );
 
         this.renderThreadCount = Math.max(1, renderThreadCount);
-        this.activityMask = null;
-        this.activityMaskInitialized = false;
-        this.deltaHiddenMask = HiddenMaskIO.computeDeltaMask(loadHiddenMaskState(), settings.getHiddenMask());
-        if (this.deltaHiddenMask != Mask.NONE) {
-            Logger.global.logInfo("Detected hidden-masks change for map '" + id + "', scheduling incremental update for affected tiles.");
+        this.masksBound = false;
+        this.deltaHiddenMask = HiddenMaskIO.computeDeltaMask(loadMaskState(storage, HIDDEN_MASKS_STATE_FILE), settings.getHiddenMask());
+        this.deltaLowresMask = HiddenMaskIO.computeDeltaMask(loadMaskState(storage, LOWRES_MASKS_STATE_FILE), settings.getLowresMask());
+        if (this.deltaHiddenMask != Mask.NONE || this.deltaLowresMask != Mask.NONE) {
+            Logger.global.logInfo("Detected mask configuration change for map '" + id + "', scheduling incremental update for affected tiles.");
         }
 
         this.lowresTileManager = new LowresTileManager(
@@ -158,45 +161,105 @@ public class BmMap {
 
         this.renderTimeSumNanos = 0;
         this.tilesRendered = 0;
-        this.scheduledSave = null;
 
         saveMapSettings();
         savePlayerState();
     }
 
-    public boolean hasHiddenDelta() {
-        return deltaHiddenMask != Mask.NONE;
+    public boolean hasActivityMasks() {
+        List<ActivityMask> list = new ArrayList<>(2);
+        collectAllActivityMasks(list);
+        return !list.isEmpty();
+    }
+
+    public void ensureMasksBound() {
+        ensureMasksBound(null);
+    }
+
+    public void ensureMasksBound(@Nullable ActivityMaskScanner.ProgressListener progressListener) {
+        if (masksBound) return;
+        synchronized (this.activityMaskLock) {
+            if (masksBound) return;
+            List<ActivityMask> activityMasks = new ArrayList<>(4);
+            collectAllActivityMasks(activityMasks);
+            if (!activityMasks.isEmpty()) {
+                ActivityMaskScanner.bindActivityMasks(
+                        world,
+                        mapSettings.getEffectiveAnyRenderMask(),
+                        activityMasks,
+                        renderThreadCount,
+                        storage::renderStateMeta,
+                        false,
+                        progressListener
+                );
+            }
+            this.masksBound = true;
+        }
+    }
+
+    private void collectAllActivityMasks(List<ActivityMask> out) {
+        ActivityMask.collect(mapSettings.getHiresMask(), out);
+        ActivityMask.collect(mapSettings.getLowresMask(), out);
+        ActivityMask.collect(mapSettings.getHiddenMask(), out);
+        ActivityMask.collect(deltaHiddenMask, out);
+        ActivityMask.collect(deltaLowresMask, out);
+    }
+
+    public boolean hasMaskDelta() {
+        return deltaHiddenMask != Mask.NONE || deltaLowresMask != Mask.NONE;
     }
 
     public boolean isCellHiddenDelta(int cellX, int cellZ, Grid grid) {
-        Mask delta = this.deltaHiddenMask;
-        if (delta == Mask.NONE) return false;
+        return isCellInDeltaMask(deltaHiddenMask, cellX, cellZ, grid, 1);
+    }
+
+    public boolean isCellLowresDelta(int cellX, int cellZ, Grid grid) {
+        return isCellInDeltaMask(deltaLowresMask, cellX, cellZ, grid, 0);
+    }
+
+    public boolean isCellAnyMaskDelta(int cellX, int cellZ, Grid grid) {
+        return isCellHiddenDelta(cellX, cellZ, grid) || isCellLowresDelta(cellX, cellZ, grid);
+    }
+
+    public static boolean isCellInDeltaMask(Mask delta, int cellX, int cellZ, Grid grid, int marginBlocks) {
+        if (delta == null || delta == Mask.NONE) return false;
+        if (delta == Mask.ALL) return true;
         int minX = grid.getCellMinX(cellX);
         int maxX = grid.getCellMaxX(cellX);
         int minZ = grid.getCellMinY(cellZ);
         int maxZ = grid.getCellMaxY(cellZ);
-        if (minX > Integer.MIN_VALUE) minX--;
-        if (maxX < Integer.MAX_VALUE) maxX++;
-        if (minZ > Integer.MIN_VALUE) minZ--;
-        if (maxZ < Integer.MAX_VALUE) maxZ++;
+        if (marginBlocks > 0) {
+            minX = (int) Math.max((long) Integer.MIN_VALUE, (long) minX - marginBlocks);
+            maxX = (int) Math.min((long) Integer.MAX_VALUE, (long) maxX + marginBlocks);
+            minZ = (int) Math.max((long) Integer.MIN_VALUE, (long) minZ - marginBlocks);
+            maxZ = (int) Math.min((long) Integer.MAX_VALUE, (long) maxZ + marginBlocks);
+        }
         return delta.test(minX, Integer.MIN_VALUE, minZ, maxX, Integer.MAX_VALUE, maxZ) != Tristate.FALSE;
     }
 
-    public synchronized void commitHiddenMaskState() {
-        ItemStorage meta = storage.renderStateMeta(HIDDEN_MASKS_STATE_FILE);
-        if (meta != null) {
-            try {
-                meta.write((OutputStream out) -> HiddenMaskIO.write(mapSettings.getHiddenMask(), out));
-            } catch (Exception ex) {
-                Logger.global.logError("Failed to save hidden-masks state for map '" + getId() + "'!", ex);
-                return;
-            }
+    public synchronized void commitMaskStates() {
+        boolean ok = writeMaskState(HIDDEN_MASKS_STATE_FILE, mapSettings.getHiddenMask())
+                & writeMaskState(LOWRES_MASKS_STATE_FILE, mapSettings.getLowresMask());
+        if (ok) {
+            this.deltaHiddenMask = Mask.NONE;
+            this.deltaLowresMask = Mask.NONE;
         }
-        this.deltaHiddenMask = Mask.NONE;
     }
 
-    private Mask loadHiddenMaskState() {
-        ItemStorage meta = storage.renderStateMeta(HIDDEN_MASKS_STATE_FILE);
+    private boolean writeMaskState(String fileName, Mask mask) {
+        ItemStorage meta = storage.renderStateMeta(fileName);
+        if (meta == null) return true;
+        try {
+            meta.write((OutputStream out) -> HiddenMaskIO.write(mask, out));
+            return true;
+        } catch (Exception ex) {
+            Logger.global.logError("Failed to save mask state '" + fileName + "' for map '" + getId() + "'!", ex);
+            return false;
+        }
+    }
+
+    public static Mask loadMaskState(MapStorage storage, String fileName) {
+        ItemStorage meta = storage.renderStateMeta(fileName);
         if (meta == null) return Mask.NONE;
         try {
             if (!meta.exists()) return Mask.NONE;
@@ -207,33 +270,8 @@ public class BmMap {
                 }
             }
         } catch (Exception ex) {
-            Logger.global.logWarning("Failed to read hidden-masks state for map '" + getId() + "', treating previous hidden-masks as empty: " + ex);
+            Logger.global.logWarning("Failed to read mask state '" + fileName + "', treating previous state as empty: " + ex);
             return Mask.NONE;
-        }
-    }
-
-    public @Nullable ActivityMaskScanner getActivityMask() {
-        return getActivityMask(null);
-    }
-
-    public @Nullable ActivityMaskScanner getActivityMask(@Nullable ActivityMaskScanner.ProgressListener progressListener) {
-        if (!mapSettings.isActivityMaskEnabled()) return null;
-        ActivityMaskScanner cached = this.activityMask;
-        if (activityMaskInitialized) return cached;
-        synchronized (this.activityMaskLock) {
-            if (!activityMaskInitialized) {
-                this.activityMask = ActivityMaskScanner.scan(
-                        world,
-                        mapSettings.getRenderMask(),
-                        mapSettings.getActivityMinInhabitedTime(),
-                        mapSettings.getActivityRadius(),
-                        renderThreadCount,
-                        storage.renderStateMeta(ACTIVITY_SEEDS_STATE_FILE),
-                        progressListener
-                );
-                this.activityMaskInitialized = true;
-            }
-            return this.activityMask;
         }
     }
 
@@ -261,15 +299,16 @@ public class BmMap {
         hiresModelManager.unrender(tile, lowresTileManager);
     }
 
-    public synchronized void saveDebounced() {
-        if (scheduledSave != null) return;
-        scheduledSave = BlueMap.SCHEDULER.schedule(() -> {
+    /**
+     * Lock-free debounced save scheduling: never blocks render worker threads even while {@link #save()} is flushing to disk.
+     */
+    public void saveDebounced() {
+        if (!debounceScheduled.compareAndSet(false, true)) return;
+        BlueMap.SCHEDULER.schedule(() -> {
+            debounceScheduled.set(false);
             try {
-                synchronized (this) {
-                    scheduledSave = null;
-                    if (storage.isClosed()) return;
-                    save();
-                }
+                if (storage.isClosed()) return;
+                save();
             } catch (Exception ex) {
                 Logger.global.logError("Failed to save map '" + getId() + "'!", ex);
             }
@@ -277,11 +316,7 @@ public class BmMap {
     }
 
     public synchronized void save() {
-        // this save makes a pending debounced save obsolete
-        if (scheduledSave != null) {
-            scheduledSave.cancel(false);
-            scheduledSave = null;
-        }
+        debounceScheduled.set(false);
 
         lowresTileManager.save();
         mapTileState.save();

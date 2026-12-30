@@ -60,6 +60,34 @@ public class BlurMask implements Mask {
         );
     }
 
+    @Override
+    public int boundMinX() {
+        int b = masks.boundMinX();
+        if (b > masks.boundMaxX()) return 1;
+        return (int) Math.max((long) Integer.MIN_VALUE, (long) b - size);
+    }
+
+    @Override
+    public int boundMinZ() {
+        int b = masks.boundMinZ();
+        if (b > masks.boundMaxZ()) return 1;
+        return (int) Math.max((long) Integer.MIN_VALUE, (long) b - size);
+    }
+
+    @Override
+    public int boundMaxX() {
+        int b = masks.boundMaxX();
+        if (masks.boundMinX() > b) return 0;
+        return (int) Math.min((long) Integer.MAX_VALUE, (long) b + size);
+    }
+
+    @Override
+    public int boundMaxZ() {
+        int b = masks.boundMaxZ();
+        if (masks.boundMinZ() > b) return 0;
+        return (int) Math.min((long) Integer.MAX_VALUE, (long) b + size);
+    }
+
     private int randomOffset(int x, int y, int z, long seed) {
         final long hash = x * 73428767L ^ y * 4382893L ^ z * 2937119L ^ seed * 457;
         return (int)((((hash * (hash + 456149) & 0x00ffffff) / (float) 0x01000000) - 0.5f) * 2 * size);

@@ -77,22 +77,25 @@ public class MapConfig implements MapSettings {
     private boolean caveDetectionUsesBlockLight = false;
 
     @Getter(AccessLevel.NONE)
-    private CombinedMask renderMask = new CombinedMask();
+    private CombinedMask hiresMask = CombinedMask.ofAll();
 
     @Getter(AccessLevel.NONE)
-    private CombinedMask hiddenMasks = new CombinedMask();
+    private CombinedMask lowresMask = new CombinedMask();
 
     @Getter(AccessLevel.NONE)
-    private transient @Nullable Mask effectiveRenderMask = null;
+    private CombinedMask hiddenMask = new CombinedMask();
 
-    private long minInhabitedTime = 0;
-    private int minInhabitedTimeRadius = 0;
+    @Getter(AccessLevel.NONE)
+    private transient @Nullable Mask cachedBlockRenderMask = null;
 
-    private boolean activityMaskEnabled = false;
-    private long activityMinInhabitedTime = 6000L;
-    private int activityRadius = 128;
+    @Getter(AccessLevel.NONE)
+    private transient @Nullable Mask cachedEffectiveHiresMask = null;
 
-    private boolean lowresFillMasked = false;
+    @Getter(AccessLevel.NONE)
+    private transient @Nullable Mask cachedEffectiveLowresMask = null;
+
+    @Getter(AccessLevel.NONE)
+    private transient @Nullable Mask cachedEffectiveAnyMask = null;
 
     private boolean renderEdges = true;
     private int edgeLightStrength = 15;
@@ -116,19 +119,72 @@ public class MapConfig implements MapSettings {
     private int lodCount = 3;
     private int lodFactor = 5;
 
+    private static Mask unwrapMask(@Nullable CombinedMask cm) {
+        if (cm == null || cm.size() == 0) return Mask.NONE;
+        if (cm.size() == 1) {
+            CombinedMask.MaskLayer first = cm.getLayers().getFirst();
+            if (first.op() == CombinedMask.Op.OR && first.mask() == Mask.ALL) return Mask.ALL;
+        }
+        return cm;
+    }
+
+    @Override
+    public Mask getHiresMask() {
+        if (!isSaveHiresLayer()) return Mask.NONE;
+        return unwrapMask(hiresMask);
+    }
+
+    @Override
+    public Mask getLowresMask() {
+        if (isRenderTopOnly() && !isSaveHiresLayer() && (lowresMask == null || lowresMask.size() == 0)) {
+            return unwrapMask(hiresMask);
+        }
+        return unwrapMask(lowresMask);
+    }
+
     @Override
     public Mask getHiddenMask() {
-        return (hiddenMasks == null || hiddenMasks.size() == 0) ? Mask.NONE : hiddenMasks;
+        return (hiddenMask == null || hiddenMask.size() == 0) ? Mask.NONE : hiddenMask;
     }
 
     @Override
     public Mask getRenderMask() {
         Mask hidden = getHiddenMask();
-        if (hidden == Mask.NONE) return renderMask;
-        Mask cached = effectiveRenderMask;
+        if (hidden == Mask.NONE) return Mask.ALL;
+        Mask cached = cachedBlockRenderMask;
         if (cached == null) {
-            cached = Mask.andNot(renderMask, hidden);
-            effectiveRenderMask = cached;
+            cached = hidden.inverted();
+            cachedBlockRenderMask = cached;
+        }
+        return cached;
+    }
+
+    @Override
+    public Mask getEffectiveHiresMask() {
+        Mask cached = cachedEffectiveHiresMask;
+        if (cached == null) {
+            cached = MapSettings.super.getEffectiveHiresMask();
+            cachedEffectiveHiresMask = cached;
+        }
+        return cached;
+    }
+
+    @Override
+    public Mask getEffectiveLowresMask() {
+        Mask cached = cachedEffectiveLowresMask;
+        if (cached == null) {
+            cached = MapSettings.super.getEffectiveLowresMask();
+            cachedEffectiveLowresMask = cached;
+        }
+        return cached;
+    }
+
+    @Override
+    public Mask getEffectiveAnyRenderMask() {
+        Mask cached = cachedEffectiveAnyMask;
+        if (cached == null) {
+            cached = MapSettings.super.getEffectiveAnyRenderMask();
+            cachedEffectiveAnyMask = cached;
         }
         return cached;
     }
@@ -158,17 +214,45 @@ public class MapConfig implements MapSettings {
     // ## legacy check ##
     @SuppressWarnings("unused")
     @Getter(AccessLevel.NONE)
-    private Integer minX, maxX, minZ, maxZ, minY, maxY;
+    private @Nullable Integer minX, maxX, minZ, maxZ, minY, maxY;
+    @SuppressWarnings("unused")
+    @Getter(AccessLevel.NONE)
+    private @Nullable ConfigurationNode renderMask, hiddenMasks;
+    @SuppressWarnings("unused")
+    @Getter(AccessLevel.NONE)
+    private @Nullable Boolean activityMaskEnabled, lowresFillMasked;
+    @SuppressWarnings("unused")
+    @Getter(AccessLevel.NONE)
+    private @Nullable Long minInhabitedTime, activityMinInhabitedTime;
+    @SuppressWarnings("unused")
+    @Getter(AccessLevel.NONE)
+    private @Nullable Integer minInhabitedTimeRadius, activityRadius;
+
     public void checkLegacy() throws ConfigurationException {
         if (
                 minX != null || maxX != null ||
                 minZ != null || maxZ != null ||
                 minY != null || maxY != null
         ) throw new ConfigurationException("""
-                Your map-configuration is outdated!
-                Looks like you updated BlueMap but did not follow the upgrade-instructions correctly.
-                To fix your config, make sure to follow all relevant upgrade-instructions from BlueMap's changelogs.
-                You can find them here: https://github.com/BlueMap-Minecraft/BlueMap/releases
+                Your map-configuration uses retired BlueMap v3 min-x/max-x fields.
+                Please migrate to hires-mask / lowres-mask / hidden-mask.
+                """.trim());
+
+        if (
+                (renderMask != null && !renderMask.isNull()) ||
+                (hiddenMasks != null && !hiddenMasks.isNull()) ||
+                activityMaskEnabled != null ||
+                activityMinInhabitedTime != null ||
+                activityRadius != null ||
+                lowresFillMasked != null ||
+                minInhabitedTime != null ||
+                minInhabitedTimeRadius != null
+        ) throw new ConfigurationException("""
+                Your map-configuration uses retired mask options (render-mask / hidden-masks / activity-mask-* / lowres-fill-masked / min-inhabited-time).
+                BlueMap-Compact now uses three unified mask lists:
+                  hires-mask:  [ { type: "activity", min-inhabited-time: 6000, radius: 256 }, { type: "circle", center-x: 0, center-z: 0, radius: 4000 } ]
+                  lowres-mask: []   # or [ { type: "all" } ] to fill non-3D areas with 2D terrain
+                  hidden-mask: []   # areas excluded from both 3D and 2D
                 """.trim());
     }
 

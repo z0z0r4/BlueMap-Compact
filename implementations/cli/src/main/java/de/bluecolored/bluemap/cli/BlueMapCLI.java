@@ -39,6 +39,7 @@ import de.bluecolored.bluemap.common.rendermanager.MapUpdatePreparationTask;
 import de.bluecolored.bluemap.common.rendermanager.RenderManager;
 import de.bluecolored.bluemap.common.rendermanager.RenderTask;
 import de.bluecolored.bluemap.common.rendermanager.TileUpdateStrategy;
+import de.bluecolored.bluemap.common.rendermanager.WorldRegionUpdateTask;
 import de.bluecolored.bluemap.common.web.*;
 import de.bluecolored.bluemap.common.web.http.HttpRequestHandler;
 import de.bluecolored.bluemap.common.web.http.HttpServer;
@@ -51,7 +52,13 @@ import de.bluecolored.bluemap.core.map.hires.HiresModelManager;
 import de.bluecolored.bluemap.core.map.hires.HiresFormat;
 import de.bluecolored.bluemap.core.map.lowres.LowresFormat;
 import de.bluecolored.bluemap.core.map.lowres.LowresTileManager;
+import de.bluecolored.bluemap.core.map.mask.ActivityMask;
+import de.bluecolored.bluemap.core.map.mask.HiddenMaskIO;
 import de.bluecolored.bluemap.core.map.mask.Mask;
+import de.bluecolored.bluemap.core.map.renderstate.MapChunkState;
+import de.bluecolored.bluemap.core.map.renderstate.MapRegionState;
+import de.bluecolored.bluemap.core.map.renderstate.MapTileState;
+import de.bluecolored.bluemap.core.map.renderstate.TileState;
 import de.bluecolored.bluemap.core.resources.pack.datapack.DataPack;
 import de.bluecolored.bluemap.core.resources.pack.resourcepack.ResourcePack;
 import de.bluecolored.bluemap.core.storage.MapStorage;
@@ -75,8 +82,11 @@ import java.io.Writer;
 import java.net.BindException;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -282,7 +292,7 @@ public class BlueMapCLI {
             String mapId = entry.getKey();
             MapConfig mapConfig = entry.getValue();
 
-            if (!mapFilter.test(mapId)) return;
+            if (!mapFilter.test(mapId)) continue;
 
             try {
                 MapStorage storage = blueMap.getOrLoadStorage(mapConfig.getStorage()).map(mapId);
@@ -435,6 +445,16 @@ public class BlueMapCLI {
             blueMap = new BlueMapService(configs);
             boolean noActions = true;
 
+            if (cmd.hasOption("dry-run")) {
+                noActions = false;
+                TileUpdateStrategy force = TileUpdateStrategy.FORCE_NONE;
+                if (cmd.hasOption("f")) force = TileUpdateStrategy.FORCE_ALL;
+                else if (cmd.hasOption("e")) force = TileUpdateStrategy.FORCE_EDGE;
+                String mapsToCheck = cmd.getOptionValue("m", (String) null);
+                cli.dryRunMaps(blueMap, force, mapsToCheck);
+                return;
+            }
+
             if (cmd.hasOption("estimate") || cmd.hasOption("benchmark-sample")) {
                 noActions = false;
                 String mapsToEstimate = cmd.getOptionValue("m", (String) null);
@@ -580,6 +600,7 @@ public class BlueMapCLI {
         options.addOption(null, "markers", false, "Updates the map-markers based on the map configs");
 
         options.addOption("u", "watch", false, "Watches for file-changes after rendering and updates the map");
+        options.addOption(null, "dry-run", false, "Simulates a map render/update against existing render-state and world files without modifying any files on disk");
         options.addOption(null, "estimate", false, "Fast multi-threaded world pre-scan estimating activity coverage, storage, and render ETA without modifying output storage");
         options.addOption(null, "benchmark-sample", true, "Implies --estimate; renders N evenly strided sample tiles into an isolated temp directory for measured throughput and disk estimates");
 
@@ -608,6 +629,302 @@ public class BlueMapCLI {
         formatter.printHelp(command + " [options]", "\nOptions:", createOptions(), "\n" + footer);
     }
 
+    public void dryRunMaps(BlueMapService blueMap, TileUpdateStrategy force, @Nullable String mapsToCheck)
+            throws ConfigurationException, IOException, InterruptedException {
+        Predicate<String> mapFilter = mapId -> true;
+        if (mapsToCheck != null) {
+            Set<String> set = Set.of(mapsToCheck.split(","));
+            mapFilter = set::contains;
+        }
+        int threads = Math.max(1, blueMap.getConfig().getCoreConfig().resolveRenderThreadCount());
+        Grid regionGrid = new Grid(512);
+        Grid chunkGrid = new Grid(16);
+
+        for (Map.Entry<String, MapConfig> entry : blueMap.getConfig().getMapConfigs().entrySet()) {
+            String mapId = entry.getKey();
+            MapConfig mapConfig = entry.getValue();
+            if (!mapFilter.test(mapId)) continue;
+            mapConfig.checkLegacy();
+
+            Path worldFolder = mapConfig.getWorld();
+            if (worldFolder == null) continue;
+
+            long t0 = System.nanoTime();
+            Path dimDir = resolveWorldDimensionDir(worldFolder, mapConfig.getDimension());
+            Path regionDir = dimDir.resolve("region");
+            Grid tileGrid = new Grid(mapConfig.getHiresTileSize(), 2);
+
+            MapStorage storage = blueMap.getOrLoadStorage(mapConfig.getStorage()).map(mapId);
+            MapTileState tileState = new MapTileState(storage.tileState());
+            MapChunkState chunkState = new MapChunkState(storage.chunkState());
+            MapRegionState regionState = new MapRegionState(storage.regionState());
+
+            Mask prevHidden = BmMap.loadMaskState(storage, BmMap.HIDDEN_MASKS_STATE_FILE);
+            Mask prevLowres = BmMap.loadMaskState(storage, BmMap.LOWRES_MASKS_STATE_FILE);
+            Mask deltaHidden = HiddenMaskIO.computeDeltaMask(prevHidden, mapConfig.getHiddenMask());
+            Mask deltaLowres = HiddenMaskIO.computeDeltaMask(prevLowres, mapConfig.getLowresMask());
+
+            // Bind any ActivityMask instances read-only (reuses rstate/activity-seeds.dat without writing!)
+            List<ActivityMask> activityMasks = new ArrayList<>(4);
+            ActivityMask.collect(mapConfig.getHiresMask(), activityMasks);
+            ActivityMask.collect(mapConfig.getLowresMask(), activityMasks);
+            ActivityMask.collect(mapConfig.getHiddenMask(), activityMasks);
+            ActivityMask.collect(deltaHidden, activityMasks);
+            ActivityMask.collect(deltaLowres, activityMasks);
+            if (!activityMasks.isEmpty()) {
+                ActivityMaskScanner.bindActivityMasks(
+                        dimDir,
+                        mapConfig.getEffectiveAnyRenderMask(),
+                        activityMasks,
+                        threads,
+                        storage::renderStateMeta,
+                        true,
+                        null
+                );
+            }
+
+            // Collect candidate regions from world region/*.mca + tracked regions in regionState
+            Map<Vector2i, Path> worldRegionFiles = new HashMap<>();
+            if (Files.isDirectory(regionDir)) {
+                try (Stream<Path> files = Files.list(regionDir)) {
+                    files.forEach(p -> {
+                        String fn = p.getFileName().toString();
+                        if (!fn.startsWith("r.") || !fn.endsWith(".mca")) return;
+                        String[] parts = fn.split("\\.");
+                        if (parts.length != 4) return;
+                        try {
+                            int rx = Integer.parseInt(parts[1]);
+                            int rz = Integer.parseInt(parts[2]);
+                            worldRegionFiles.put(new Vector2i(rx, rz), p);
+                        } catch (NumberFormatException ignore) {}
+                    });
+                }
+            }
+
+            Set<Vector2i> candidateRegions = new HashSet<>();
+            Predicate<Vector2i> boundsFilter = mapConfig.getCellRenderBoundariesFilter(regionGrid, true);
+            for (Vector2i r : worldRegionFiles.keySet()) {
+                if (boundsFilter.test(r)) candidateRegions.add(r);
+            }
+            boolean hasDelta = (deltaHidden != Mask.NONE || deltaLowres != Mask.NONE);
+            if (mapConfig.isCheckForRemovedRegions() || hasDelta) {
+                boolean checkAll = mapConfig.isCheckForRemovedRegions();
+                regionState.forEach((rx, rz, _) -> {
+                    if (checkAll
+                            || BmMap.isCellInDeltaMask(deltaHidden, rx, rz, regionGrid, 1)
+                            || BmMap.isCellInDeltaMask(deltaLowres, rx, rz, regionGrid, 0)) {
+                        candidateRegions.add(new Vector2i(rx, rz));
+                    }
+                });
+            }
+
+            // Sort by CellStorage cell locality
+            List<Vector2i> sortedRegions = new ArrayList<>(candidateRegions);
+            sortedRegions.sort((a, b) -> {
+                int arx6 = a.getX() >> 6, brx6 = b.getX() >> 6;
+                if (arx6 != brx6) return Integer.compare(arx6, brx6);
+                int arz6 = a.getY() >> 6, brz6 = b.getY() >> 6;
+                if (arz6 != brz6) return Integer.compare(arz6, brz6);
+                int arx3 = a.getX() >> 3, brx3 = b.getX() >> 3;
+                if (arx3 != brx3) return Integer.compare(arx3, brx3);
+                int arz3 = a.getY() >> 3, brz3 = b.getY() >> 3;
+                if (arz3 != brz3) return Integer.compare(arz3, brz3);
+                int cx = Integer.compare(a.getX(), b.getX());
+                return cx != 0 ? cx : Integer.compare(a.getY(), b.getY());
+            });
+
+            long keep3D = 0, renderNewOrUpgrade3D = 0, rerenderChanged3D = 0;
+            long keep2D = 0, render2DOnly = 0, downgrade3Dto2D = 0;
+            long unrenderToVoidFrom3D = 0, unrenderToVoidFrom2D = 0, skipVoid = 0;
+            int scheduledRegions = 0, preExcludedRegions = 0;
+            Mask effectiveLowresMask = mapConfig.getEffectiveLowresMask();
+            byte[] headerBuf = new byte[8192];
+            int[] chunkHashes = new int[1024];
+            Map<Long, Boolean> tileChunksChanged = new HashMap<>(Math.max(16, sortedRegions.size() * 16));
+            Set<Long> preExcludedTileSet = new HashSet<>();
+
+            for (Vector2i region : sortedRegions) {
+                Vector2i tileMin = regionGrid.getCellMin(region, tileGrid);
+                Vector2i tileMax = regionGrid.getCellMax(region, tileGrid);
+                boolean anyWork = false;
+                for (int tx = tileMin.getX(); tx <= tileMax.getX() && !anyWork; tx++) {
+                    for (int tz = tileMin.getY(); tz <= tileMax.getY(); tz++) {
+                        Vector2i tile = new Vector2i(tx, tz);
+                        TileState old = tileState.get(tx, tz).getState();
+                        boolean wasH = (old == TileState.RENDERED || old == TileState.RENDERED_EDGE);
+                        boolean wasL = (old == TileState.LOW_INHABITED_TIME_LOWRES);
+                        boolean had = wasH || wasL;
+                        boolean compHid = mapConfig.isTileCompletelyHidden(tile, tileGrid);
+                        boolean hidChg = BmMap.isCellInDeltaMask(deltaHidden, tx, tz, tileGrid, 1);
+                        boolean lrChg = BmMap.isCellInDeltaMask(deltaLowres, tx, tz, tileGrid, 0);
+                        boolean w3 = !compHid && mapConfig.isCellHires(tx, tz, tileGrid);
+                        boolean w2 = !compHid && !w3 && mapConfig.isCellLowresOnly(tx, tz, tileGrid);
+                        if (w3 || w2 || had || (old == TileState.OUT_OF_BOUNDS && (hidChg || lrChg))) {
+                            anyWork = true;
+                            break;
+                        }
+                    }
+                }
+                if (!anyWork) {
+                    preExcludedRegions++;
+                    for (int tx = tileMin.getX(); tx <= tileMax.getX(); tx++) {
+                        for (int tz = tileMin.getY(); tz <= tileMax.getY(); tz++) {
+                            preExcludedTileSet.add((((long) tx) << 32) | (tz & 0xFFFFFFFFL));
+                        }
+                    }
+                    continue;
+                }
+
+                scheduledRegions++;
+                Arrays.fill(chunkHashes, 0);
+                Path mcaPath = worldRegionFiles.get(region);
+                if (mcaPath != null && Files.exists(mcaPath)) {
+                    readMcaChunkTimestamps(mcaPath, headerBuf, chunkHashes);
+                }
+
+                int regionChunkMinX = region.getX() << 5;
+                int regionChunkMinZ = region.getY() << 5;
+
+                for (int tx = tileMin.getX(); tx <= tileMax.getX(); tx++) {
+                    for (int tz = tileMin.getY(); tz <= tileMax.getY(); tz++) {
+                        boolean chunksChanged = false;
+                        int cMinX = tileGrid.getCellMinX(tx, chunkGrid), cMaxX = tileGrid.getCellMaxX(tx, chunkGrid);
+                        int cMinZ = tileGrid.getCellMinY(tz, chunkGrid), cMaxZ = tileGrid.getCellMaxY(tz, chunkGrid);
+                        outerChunk:
+                        for (int cx = cMinX; cx <= cMaxX; cx++) {
+                            for (int cz = cMinZ; cz <= cMaxZ; cz++) {
+                                int dx = cx - regionChunkMinX, dz = cz - regionChunkMinZ;
+                                if (dx >= 0 && dx < 32 && dz >= 0 && dz < 32) {
+                                    if (chunkHashes[(dz << 5) | dx] != chunkState.get(cx, cz)) {
+                                        chunksChanged = true;
+                                        break outerChunk;
+                                    }
+                                }
+                            }
+                        }
+                        long tileKey = (((long) tx) << 32) | (tz & 0xFFFFFFFFL);
+                        tileChunksChanged.merge(tileKey, chunksChanged, Boolean::logicalOr);
+                    }
+                }
+            }
+
+            preExcludedTileSet.removeAll(tileChunksChanged.keySet());
+            skipVoid += preExcludedTileSet.size();
+
+            for (Map.Entry<Long, Boolean> te : tileChunksChanged.entrySet()) {
+                long tileKey = te.getKey();
+                int tx = (int) (tileKey >> 32);
+                int tz = (int) tileKey;
+                boolean chunksChanged = te.getValue();
+                Vector2i tile = new Vector2i(tx, tz);
+                TileState old = tileState.get(tx, tz).getState();
+                boolean wasH = (old == TileState.RENDERED || old == TileState.RENDERED_EDGE);
+                boolean forced = force.test(old);
+                boolean hidChg = BmMap.isCellInDeltaMask(deltaHidden, tx, tz, tileGrid, 1);
+                boolean lrChg = BmMap.isCellInDeltaMask(deltaLowres, tx, tz, tileGrid, 0);
+
+                WorldRegionUpdateTask.ResolvedTilePlan plan = WorldRegionUpdateTask.resolveTilePlan(
+                        mapConfig, effectiveLowresMask, tileGrid, tile, old,
+                        forced, chunksChanged, hidChg, lrChg
+                );
+                switch (plan.mode()) {
+                    case WorldRegionUpdateTask.MODE_NONE -> {
+                        if (wasH) keep3D++;
+                        else if (old == TileState.LOW_INHABITED_TIME_LOWRES) keep2D++;
+                        else skipVoid++;
+                    }
+                    case WorldRegionUpdateTask.MODE_RENDER_3D -> {
+                        if (wasH) rerenderChanged3D++;
+                        else renderNewOrUpgrade3D++;
+                    }
+                    case WorldRegionUpdateTask.MODE_RENDER_2D_ONLY -> render2DOnly++;
+                    case WorldRegionUpdateTask.MODE_FAST_DOWNGRADE_KEEP_2D -> downgrade3Dto2D++;
+                    case WorldRegionUpdateTask.MODE_UNRENDER_VOID -> {
+                        if (wasH) unrenderToVoidFrom3D++;
+                        else unrenderToVoidFrom2D++;
+                    }
+                    default -> skipVoid++;
+                }
+            }
+
+            double dtSec = (System.nanoTime() - t0) / 1e9;
+            int tileSize = mapConfig.getHiresTileSize();
+            double areaScale = (tileSize / 32.0) * (tileSize / 32.0);
+            double hiresRate = (threads * 2.5) / areaScale;
+            double topOnlyRate = (threads * 11.25) / areaScale;
+            long total3DRenders = renderNewOrUpgrade3D + rerenderChanged3D;
+            double estSec = total3DRenders / Math.max(0.1, hiresRate)
+                    + render2DOnly / Math.max(0.1, topOnlyRate)
+                    + (downgrade3Dto2D + unrenderToVoidFrom3D + unrenderToVoidFrom2D) * 0.002;
+
+            System.out.printf("=== Dry-Run Plan: %s (%s) [0 files modified] ===%n", mapId, worldFolder);
+            System.out.printf("Analysis Time: %.2f s (%d threads) | Strategy: %s | Mask Delta: hidden=%s, lowres=%s%n",
+                    dtSec, threads,
+                    force == TileUpdateStrategy.FORCE_ALL ? "FORCE_ALL (-f)"
+                            : (force == TileUpdateStrategy.FORCE_EDGE ? "FORCE_EDGE (-e)" : "INCREMENTAL (-r)"),
+                    deltaHidden != Mask.NONE ? "CHANGED" : "unchanged",
+                    deltaLowres != Mask.NONE ? "CHANGED" : "unchanged");
+            System.out.printf("Regions: %,d in world dir | %,d candidates -> %,d scheduled, %,d skipped%n",
+                    worldRegionFiles.size(), sortedRegions.size(), scheduledRegions, preExcludedRegions);
+            System.out.printf("Tile Plan (%dx%d tiles):%n", tileSize, tileSize);
+            System.out.printf("  [3D Hires]    Keep unchanged : %,d%n", keep3D);
+            System.out.printf("  [3D Hires]    Render new/upg : +%,d%n", renderNewOrUpgrade3D);
+            System.out.printf("  [3D Hires]    Re-render chg  : %,d%n", rerenderChanged3D);
+            System.out.printf("  [2D Lowres]   Keep unchanged : %,d%n", keep2D);
+            System.out.printf("  [2D Lowres]   Render 2D-only : +%,d%n", render2DOnly);
+            System.out.printf("  [Downgrade]   3D -> 2D-only  : %,d (deletes .bmt, keeps 2D)%n", downgrade3Dto2D);
+            System.out.printf("  [Unrender]    Delete -> Void : %,d (from 3D: %,d, from 2D: %,d)%n",
+                    unrenderToVoidFrom3D + unrenderToVoidFrom2D, unrenderToVoidFrom3D, unrenderToVoidFrom2D);
+            System.out.printf("  [Void]        Skip excluded  : %,d%n", skipVoid);
+            System.out.printf("Estimated Update ETA (%d threads): ~%s%n%n", threads, formatDurationSec(estSec));
+        }
+    }
+
+    private static void readMcaChunkTimestamps(Path mcaPath, byte[] headerBuf, int[] chunkHashes) {
+        try (FileChannel ch = FileChannel.open(mcaPath, StandardOpenOption.READ)) {
+            if (ch.size() < 8192L) return;
+            ByteBuffer bb = ByteBuffer.wrap(headerBuf, 0, 8192);
+            long pos = 0;
+            while (bb.hasRemaining()) {
+                int n = ch.read(bb, pos);
+                if (n < 0) return;
+                pos += n;
+            }
+            for (int xz = 0; xz < 1024; xz++) {
+                int sizeSectors = headerBuf[(xz << 2) + 3] & 0xFF;
+                if (sizeSectors <= 0) continue;
+                int o = 4096 + (xz << 2);
+                chunkHashes[xz] = ((headerBuf[o] & 0xFF) << 24)
+                        | ((headerBuf[o + 1] & 0xFF) << 16)
+                        | ((headerBuf[o + 2] & 0xFF) << 8)
+                        | (headerBuf[o + 3] & 0xFF);
+            }
+        } catch (IOException ignore) {}
+    }
+
+    private static Path resolveWorldDimensionDir(Path worldFolder, @Nullable Key configuredDimension) {
+        Key dimension = configuredDimension;
+        Path resolvedWorld = worldFolder.normalize();
+        if (dimension == null) {
+            if (resolvedWorld.endsWith("DIM-1")) {
+                resolvedWorld = resolvedWorld.getParent();
+                dimension = DataPack.DIMENSION_THE_NETHER;
+            } else if (resolvedWorld.endsWith("DIM1")) {
+                resolvedWorld = resolvedWorld.getParent();
+                dimension = DataPack.DIMENSION_THE_END;
+            } else if (resolvedWorld.getNameCount() > 3 &&
+                    resolvedWorld.getName(resolvedWorld.getNameCount() - 3).toString().equals("dimensions")) {
+                String ns = resolvedWorld.getName(resolvedWorld.getNameCount() - 2).toString();
+                String val = resolvedWorld.getName(resolvedWorld.getNameCount() - 1).toString();
+                resolvedWorld = resolvedWorld.subpath(0, resolvedWorld.getNameCount() - 3);
+                dimension = new Key(ns, val);
+            } else {
+                dimension = DataPack.DIMENSION_OVERWORLD;
+            }
+        }
+        return resolveDimensionFolder(resolvedWorld, dimension);
+    }
+
     public void estimateMaps(BlueMapService blueMap, @Nullable String mapsToEstimate, int benchmarkSample)
             throws ConfigurationException, IOException, InterruptedException {
         Predicate<String> mapFilter = mapId -> true;
@@ -622,6 +939,7 @@ public class BlueMapCLI {
             String mapId = entry.getKey();
             MapConfig mapConfig = entry.getValue();
             if (!mapFilter.test(mapId)) continue;
+            mapConfig.checkLegacy();
             Path worldFolder = mapConfig.getWorld();
             if (worldFolder == null) continue;
 
@@ -647,20 +965,29 @@ public class BlueMapCLI {
 
             Path dimDir = resolveDimensionFolder(resolvedWorld, dimension);
             Grid tileGrid = new Grid(mapConfig.getHiresTileSize(), 2);
-            Mask renderMask = mapConfig.getRenderMask();
+
+            List<ActivityMask> customActivityMasks = new ArrayList<>(4);
+            ActivityMask.collect(mapConfig.getHiresMask(), customActivityMasks);
+            ActivityMask.collect(mapConfig.getLowresMask(), customActivityMasks);
+            ActivityMask.collect(mapConfig.getHiddenMask(), customActivityMasks);
+
+            long refMinInhabited = customActivityMasks.isEmpty() ? 6000L : customActivityMasks.getFirst().getMinInhabitedTime();
+            int refRadius = customActivityMasks.isEmpty() ? 128 : customActivityMasks.getFirst().getRadius();
+            Mask preScanFilter = mapConfig.getEffectiveAnyRenderMask();
 
             long[] lastEstLogNs = {System.nanoTime()};
             ActivityMaskScanner.ActivityScanReport rep = ActivityMaskScanner.scanForEstimate(
                     dimDir,
                     tileGrid,
                     chunkGrid,
-                    renderMask,
+                    preScanFilter,
                     mapConfig.getLowresTileSize(),
                     mapConfig.getLodCount(),
                     mapConfig.getLodFactor(),
-                    mapConfig.getActivityMinInhabitedTime(),
-                    mapConfig.getActivityRadius(),
+                    refMinInhabited,
+                    refRadius,
                     threads,
+                    customActivityMasks,
                     (done, total) -> {
                         if (total <= 0) return;
                         long now = System.nanoTime();
@@ -723,7 +1050,7 @@ public class BlueMapCLI {
                     HiresModelManager hmm = new HiresModelManager(world, tempStorage.hiresTiles(), resourcePack, gallery, mapConfig, tileGrid, hrFmt);
                     LowresTileManager ltm = new LowresTileManager(tempStorage, new Grid(mapConfig.getLowresTileSize()), mapConfig.getLodCount(), mapConfig.getLodFactor());
 
-                    List<Vector2i> sampleTiles = rep.sampleHiresTiles(benchmarkSample, mapConfig.isActivityMaskEnabled());
+                    List<Vector2i> sampleTiles = rep.sampleHiresTiles(benchmarkSample, !customActivityMasks.isEmpty());
                     actualSample = sampleTiles.size();
                     int warmupCount = Math.min(threads * 2, Math.min(16, actualSample));
 
@@ -821,7 +1148,48 @@ public class BlueMapCLI {
                 }
             }
 
-            printEstimateReport(mapId, worldFolder, rep, threads, tileSize, measured, lowresMeasured, actualSample, hiresRate, topOnlyRate, avgHiresBytes, avgHiresDisk4k, avgLowresBytes, avgLowresDisk4k);
+            // Evaluate exact configured hires-mask / lowres-mask / hidden-mask tile counts over populated tiles
+            long[] cfgCounts = {0L, 0L}; // [0]=cfg3DTiles, [1]=cfg2DOnlyTiles
+            Grid lowresGrid = new Grid(mapConfig.getLowresTileSize());
+            int lodCount = Math.max(0, mapConfig.getLodCount());
+            int lodFactor = mapConfig.getLodFactor();
+            ActivityMaskScanner.RegionBitmap[] cfgLowresBitmaps = new ActivityMaskScanner.RegionBitmap[lodCount];
+            for (int l = 0; l < lodCount; l++) cfgLowresBitmaps[l] = new ActivityMaskScanner.RegionBitmap();
+
+            rep.getPopulatedHiresTiles().forEachChunk((tx, tz) -> {
+                Vector2i t = new Vector2i(tx, tz);
+                if (mapConfig.isTileCompletelyHidden(t, tileGrid)) return;
+                boolean w3 = mapConfig.isCellHires(tx, tz, tileGrid);
+                boolean w2 = !w3 && mapConfig.isCellLowresOnly(tx, tz, tileGrid);
+                if (!w3 && !w2) return;
+                if (w3) cfgCounts[0]++;
+                else cfgCounts[1]++;
+                if (lodCount > 0) {
+                    int minBx = tileGrid.getCellMinX(tx), maxBx = tileGrid.getCellMaxX(tx);
+                    int minBz = tileGrid.getCellMinY(tz), maxBz = tileGrid.getCellMaxY(tz);
+                    int lx0 = lowresGrid.getCellX(minBx), lx1 = lowresGrid.getCellX(maxBx);
+                    int lz0 = lowresGrid.getCellY(minBz), lz1 = lowresGrid.getCellY(maxBz);
+                    for (int lx = lx0; lx <= lx1; lx++) {
+                        for (int lz = lz0; lz <= lz1; lz++) {
+                            cfgLowresBitmaps[0].set(lx, lz);
+                            int plx = lx, plz = lz;
+                            for (int l = 1; l < lodCount; l++) {
+                                plx = Math.floorDiv(plx, lodFactor);
+                                plz = Math.floorDiv(plz, lodFactor);
+                                cfgLowresBitmaps[l].set(plx, plz);
+                            }
+                        }
+                    }
+                }
+            });
+            long cfgLowresFiles = 0;
+            for (ActivityMaskScanner.RegionBitmap lb : cfgLowresBitmaps) cfgLowresFiles += lb.count();
+
+            printEstimateReport(
+                    mapId, worldFolder, rep, threads, tileSize, measured, lowresMeasured, actualSample,
+                    hiresRate, topOnlyRate, avgHiresBytes, avgHiresDisk4k, avgLowresBytes, avgLowresDisk4k,
+                    cfgCounts[0], cfgCounts[1], cfgLowresFiles
+            );
         }
     }
 
@@ -864,7 +1232,10 @@ public class BlueMapCLI {
             double avgHiresBytes,
             double avgHiresDisk4k,
             double avgLowresBytes,
-            double avgLowresDisk4k
+            double avgLowresDisk4k,
+            long cfg3DTiles,
+            long cfg2DOnlyTiles,
+            long cfgLowresFiles
     ) {
         double preScanSec = rep.scanTimeMs / 1000.0;
         double activePct = rep.fullHiresTiles > 0 ? (100.0 * rep.activeHiresTiles / rep.fullHiresTiles) : 0.0;
@@ -918,12 +1289,27 @@ public class BlueMapCLI {
         double actFill4k = rep.activeHiresTiles * avgHiresDisk4k + rep.lowresTiles * avgLowresDisk4k;
         double actFillEta = actVoidEta + maskedTiles / Math.max(0.1, topOnlyRate);
 
+        double cfgFillRatio = (rep.fullHiresTiles > 0 && cfgLowresFiles > 0)
+                ? Math.clamp(((double) (cfg3DTiles + cfg2DOnlyTiles) / Math.max(1.0, (double) rep.fullHiresTiles))
+                        * ((double) Math.max(1L, rep.lowresTiles) / (double) cfgLowresFiles), 0.1, 1.0)
+                : 1.0;
+        double cfgAvgLrBytes = avgLowresBytes * cfgFillRatio;
+        double cfgAvgLr4k = cfgAvgLrBytes > 0 ? Math.ceil(cfgAvgLrBytes / 4096.0) * 4096.0 : 0.0;
+        double cfgLog = cfg3DTiles * avgHiresBytes + cfgLowresFiles * cfgAvgLrBytes;
+        double cfg4k = cfg3DTiles * avgHiresDisk4k + cfgLowresFiles * cfgAvgLr4k;
+        double cfgEta = (cfg3DTiles < rep.fullHiresTiles ? preScanSec : 0.0)
+                + cfg3DTiles / Math.max(0.1, hiresRate)
+                + cfg2DOnlyTiles / Math.max(0.1, topOnlyRate);
+
         System.out.printf("[Estimated Storage & Render Time (%d threads, %s)]%n", threads, src);
-        System.out.printf("  1. Full 3D (no activity mask)         : ~%s logical (~%s on 4K disk) | ~%,d files | ETA ~%s%n",
+        System.out.printf("  * Configured (3D: %,d, 2D-only: %,d) : ~%s logical (~%s on 4K disk) | ~%,d files | ETA ~%s%n",
+                cfg3DTiles, cfg2DOnlyTiles, formatBytes(cfgLog), formatBytes(cfg4k),
+                cfg3DTiles + cfgLowresFiles, formatDurationSec(cfgEta));
+        System.out.printf("  1. Full 3D (hires-mask: [all])        : ~%s logical (~%s on 4K disk) | ~%,d files | ETA ~%s%n",
                 formatBytes(fullLog), formatBytes(full4k), rep.fullHiresTiles + rep.lowresTiles, formatDurationSec(fullEta));
-        System.out.printf("  2. Activity + Clean Void (fill=false) : ~%s logical (~%s on 4K disk) | ~%,d files | ETA ~%s%n",
+        System.out.printf("  2. Activity Only (lowres-mask: [])    : ~%s logical (~%s on 4K disk) | ~%,d files | ETA ~%s%n",
                 formatBytes(actVoidLog), formatBytes(actVoid4k), rep.activeHiresTiles + rep.activeLowresTiles, formatDurationSec(actVoidEta));
-        System.out.printf("  3. Activity + Lowres Fill (fill=true) : ~%s logical (~%s on 4K disk) | ~%,d files | ETA ~%s%n",
+        System.out.printf("  3. Activity + 2D Fill (lowres: [all]) : ~%s logical (~%s on 4K disk) | ~%,d files | ETA ~%s%n",
                 formatBytes(actFillLog), formatBytes(actFill4k), rep.activeHiresTiles + rep.lowresTiles, formatDurationSec(actFillEta));
     }
 

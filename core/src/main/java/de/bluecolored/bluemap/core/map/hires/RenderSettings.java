@@ -33,59 +33,70 @@ import java.util.function.Predicate;
 
 public interface RenderSettings {
 
-    /**
-     * The y-level below which "caves" will not be rendered
-     */
     int getRemoveCavesBelowY();
 
-    /**
-     * The y-level relative to the ocean-floor heightmap below which caves will not be rendered
-     */
     int getCaveDetectionOceanFloor();
 
-    /**
-     * If blocklight should be used instead of skylight to detect "caves"
-     */
     boolean isCaveDetectionUsesBlockLight();
 
-    /**
-     * The (default) ambient light of this world (0-1)
-     */
     float getAmbientLight();
 
-    /**
-     * The same as the maximum height, but blocks that are above this value are treated as AIR.<br>
-     * This leads to the top-faces being rendered instead of them being culled.
-     */
     default boolean isRenderEdges() {
         return true;
     }
 
-    /**
-     * The sunlight-strength that the air blocks produced by {@link #isRenderEdges()} will have.
-     */
     default int getEdgeLightStrength() { return 15; }
 
     default boolean isIgnoreMissingLightData() {
         return false;
     }
 
-    /**
-     * When true (e.g. {@link HiresFormat#BMT}), enables the compact client-side pipeline:
-     * skips server-side {@code testAo()} and keeps {@code isRandomOffset()} unbaked via sunlight bit 4.
-     * When false (e.g. {@link HiresFormat#PRBM}), produces 100% upstream-compatible PRBM v1 geometry.
-     */
     default boolean isCompactClientPipeline() {
         return false;
     }
 
+    /**
+     * Active block-level render mask for the current render pass:
+     * <ul>
+     *   <li>3D hires pass: {@code !hiddenMask} (full 128x128 tile coverage with exact block/Y-level carving of {@code hidden-mask})</li>
+     *   <li>2D top-only pass: {@code lowresMask AND !hiddenMask}</li>
+     * </ul>
+     */
     Mask getRenderMask();
 
     /**
-     * Mask of areas that must never be rendered in either 3D hires or 2D lowres (even with {@code lowres-fill-masked}).
+     * Mask selecting where 3D hires models (plus their underlying 2D overview pixels) are rendered.
+     */
+    default Mask getHiresMask() {
+        return Mask.ALL;
+    }
+
+    /**
+     * Mask selecting where extra 2D top-only lowres terrain is rendered outside {@link #getHiresMask()}.
+     */
+    default Mask getLowresMask() {
+        return Mask.NONE;
+    }
+
+    /**
+     * Highest-priority exclusion mask removed from both 3D hires and 2D lowres rendering.
      */
     default Mask getHiddenMask() {
         return Mask.NONE;
+    }
+
+    default Mask getEffectiveHiresMask() {
+        if (!isSaveHiresLayer()) return Mask.NONE;
+        return Mask.andNot(getHiresMask(), getHiddenMask());
+    }
+
+    default Mask getEffectiveLowresMask() {
+        return Mask.andNot(getLowresMask(), getHiddenMask());
+    }
+
+    default Mask getEffectiveAnyRenderMask() {
+        Mask union = isSaveHiresLayer() ? Mask.or(getHiresMask(), getLowresMask()) : getLowresMask();
+        return Mask.andNot(union, getHiddenMask());
     }
 
     default boolean isTileCompletelyHidden(Vector2i cell, Grid grid) {
@@ -95,6 +106,34 @@ public interface RenderSettings {
                 grid.getCellMinX(cell.getX()), Integer.MIN_VALUE, grid.getCellMinY(cell.getY()),
                 grid.getCellMaxX(cell.getX()), Integer.MAX_VALUE, grid.getCellMaxY(cell.getY())
         ) == Tristate.TRUE;
+    }
+
+    default boolean isCellHires(int cellX, int cellZ, Grid grid) {
+        Mask m = getEffectiveHiresMask();
+        if (m == Mask.NONE) return false;
+        return m.test(
+                grid.getCellMinX(cellX), Integer.MIN_VALUE, grid.getCellMinY(cellZ),
+                grid.getCellMaxX(cellX), Integer.MAX_VALUE, grid.getCellMaxY(cellZ)
+        ) != Tristate.FALSE;
+    }
+
+    default boolean isCellLowresOnly(int cellX, int cellZ, Grid grid) {
+        if (isCellHires(cellX, cellZ, grid)) return false;
+        Mask m = getEffectiveLowresMask();
+        if (m == Mask.NONE) return false;
+        return m.test(
+                grid.getCellMinX(cellX), Integer.MIN_VALUE, grid.getCellMinY(cellZ),
+                grid.getCellMaxX(cellX), Integer.MAX_VALUE, grid.getCellMaxY(cellZ)
+        ) != Tristate.FALSE;
+    }
+
+    default boolean isCellAnyRendered(int cellX, int cellZ, Grid grid) {
+        Mask m = getEffectiveAnyRenderMask();
+        if (m == Mask.NONE) return false;
+        return m.test(
+                grid.getCellMinX(cellX), Integer.MIN_VALUE, grid.getCellMinY(cellZ),
+                grid.getCellMaxX(cellX), Integer.MAX_VALUE, grid.getCellMaxY(cellZ)
+        ) != Tristate.FALSE;
     }
 
     default boolean isInsideRenderBoundaries(int x, int z) {
@@ -112,12 +151,11 @@ public interface RenderSettings {
         ).getOr(allowPartiallyIncludedCells);
     }
 
-    /**
-     * Returns a predicate which is filtering out all cells of a {@link Grid}
-     * that are outside the render boundaries.
-     */
     default Predicate<Vector2i> getCellRenderBoundariesFilter(Grid grid, boolean allowPartiallyIncludedCells) {
-        return cell -> isInsideRenderBoundaries(cell, grid, allowPartiallyIncludedCells);
+        if (allowPartiallyIncludedCells) {
+            return cell -> isCellAnyRendered(cell.getX(), cell.getY(), grid);
+        }
+        return cell -> isInsideRenderBoundaries(cell, grid, false);
     }
 
     boolean isSaveHiresLayer();

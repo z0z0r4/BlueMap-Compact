@@ -34,6 +34,7 @@ public class EllipseMask implements Mask {
     private final Vector2d center;
     private final double radiusSquaredX, radiusSquaredZ;
     private final int minY, maxY;
+    private final int bMinX, bMinZ, bMaxX, bMaxZ;
 
     private EllipseMask(Vector2d center, double radiusSquaredX, double radiusSquaredZ, int minY, int maxY, boolean rawSquared) {
         this.center = center;
@@ -41,6 +42,12 @@ public class EllipseMask implements Mask {
         this.radiusSquaredZ = radiusSquaredZ;
         this.minY = minY;
         this.maxY = maxY;
+        double rx = Math.sqrt(Math.max(0.0, radiusSquaredX));
+        double rz = Math.sqrt(Math.max(0.0, radiusSquaredZ));
+        this.bMinX = clampToInt(Math.floor(center.getX() - rx));
+        this.bMaxX = clampToInt(Math.ceil(center.getX() + rx));
+        this.bMinZ = clampToInt(Math.floor(center.getY() - rz));
+        this.bMaxZ = clampToInt(Math.ceil(center.getY() + rz));
     }
 
     public static EllipseMask fromRadiiSquared(Vector2d center, double radiusSquaredX, double radiusSquaredZ, int minY, int maxY) {
@@ -48,19 +55,17 @@ public class EllipseMask implements Mask {
     }
 
     public EllipseMask(Vector2d center, double radius, int minY, int maxY) {
-        this.center = center;
-        this.radiusSquaredX = radius * radius;
-        this.radiusSquaredZ = radiusSquaredX;
-        this.minY = minY;
-        this.maxY = maxY;
+        this(center, radius * radius, radius * radius, minY, maxY, true);
     }
 
     public EllipseMask(Vector2d center, double radiusX, double radiusZ, int minY, int maxY) {
-        this.center = center;
-        this.radiusSquaredX = radiusX * radiusX;
-        this.radiusSquaredZ = radiusZ * radiusZ;
-        this.minY = minY;
-        this.maxY = maxY;
+        this(center, radiusX * radiusX, radiusZ * radiusZ, minY, maxY, true);
+    }
+
+    private static int clampToInt(double v) {
+        if (v <= Integer.MIN_VALUE) return Integer.MIN_VALUE;
+        if (v >= Integer.MAX_VALUE) return Integer.MAX_VALUE;
+        return (int) v;
     }
 
     @Override
@@ -110,5 +115,10 @@ public class EllipseMask implements Mask {
     public boolean isEdge(int minX, int minZ, int maxX, int maxZ) {
         return testXZ(minX, minZ, maxX, maxZ) == Tristate.UNDEFINED;
     }
+
+    @Override public int boundMinX() { return bMinX; }
+    @Override public int boundMinZ() { return bMinZ; }
+    @Override public int boundMaxX() { return bMaxX; }
+    @Override public int boundMaxZ() { return bMaxZ; }
 
 }

@@ -28,6 +28,7 @@ import com.flowpowered.math.vector.Vector2i;
 import de.bluecolored.bluemap.common.config.BlueMapConfigManager;
 import de.bluecolored.bluemap.common.plugin.Plugin;
 import de.bluecolored.bluemap.core.map.BmMap;
+import de.bluecolored.bluemap.core.util.Tristate;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import net.kyori.adventure.text.Component;
@@ -47,8 +48,11 @@ public class TileInsideBoundsCheck implements Check {
 
     @Override
     public CheckResult getResult() {
-        return map.getMapSettings().isInsideRenderBoundaries(position.getX(), position.getY()) ?
-                CheckResult.OK : CheckResult.BAD;
+        int x = position.getX();
+        int z = position.getY();
+        boolean inside = map.getMapSettings().getEffectiveAnyRenderMask()
+                .test(x, Integer.MIN_VALUE, z, x, Integer.MAX_VALUE, z) != Tristate.FALSE;
+        return inside ? CheckResult.OK : CheckResult.BAD;
     }
 
     @Override
@@ -63,15 +67,14 @@ public class TileInsideBoundsCheck implements Check {
                         make sure your %
                         in % is correct
                         """.strip(),
-                        text("render-mask").color(HIGHLIGHT_COLOR),
+                        text("hires-mask / lowres-mask / hidden-mask").color(HIGHLIGHT_COLOR),
                         formatConfigFilePath("maps/" + map.getId()).color(HIGHLIGHT_COLOR)
                 ).color(BASE_COLOR),
                 empty(),
                 format("""
-                        more info about the % setting can
+                        more info about mask settings can
                         be found %
                         """.strip(),
-                        text("render-mask").color(HIGHLIGHT_COLOR),
                         text("in the wiki")
                                 .hoverEvent(text(WIKI_LINK_RENDER_MASKS))
                                 .clickEvent(ClickEvent.openUrl(WIKI_LINK_RENDER_MASKS))

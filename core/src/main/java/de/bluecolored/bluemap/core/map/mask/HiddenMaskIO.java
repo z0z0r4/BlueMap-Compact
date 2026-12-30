@@ -19,15 +19,15 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Deterministic binary serialization and symmetric-difference delta computation for {@code hidden-masks}.
- * Stored internally in {@code rstate/hidden-masks.dat} (never web-exposed) so adding, modifying, or removing
- * hidden areas updates affected tiles incrementally on plain {@code -r}.
+ * Deterministic binary serialization and delta computation for mask lists ({@code hidden-mask}, {@code lowres-mask}).
+ * Supports Format v2 ({@link CombinedMask.Op} + {@link ActivityMask}) while reading v1 seamlessly.
  */
 public final class HiddenMaskIO {
 
     private static final byte MAGIC_0 = 'H';
     private static final byte MAGIC_1 = 'M';
-    private static final byte FORMAT_VERSION = 1;
+    private static final byte FORMAT_V1 = 1;
+    private static final byte FORMAT_V2 = 2;
 
     private static final byte TAG_NONE = 0;
     private static final byte TAG_ALL = 1;
@@ -36,6 +36,7 @@ public final class HiddenMaskIO {
     private static final byte TAG_POLYGON = 4;
     private static final byte TAG_BLUR = 5;
     private static final byte TAG_COMBINED = 6;
+    private static final byte TAG_ACTIVITY = 7;
 
     private HiddenMaskIO() {}
 
@@ -43,7 +44,7 @@ public final class HiddenMaskIO {
         DataOutputStream dos = new DataOutputStream(out);
         dos.writeByte(MAGIC_0);
         dos.writeByte(MAGIC_1);
-        dos.writeByte(FORMAT_VERSION);
+        dos.writeByte(FORMAT_V2);
         writeMask(mask, dos);
         dos.flush();
     }
@@ -53,14 +54,14 @@ public final class HiddenMaskIO {
         byte m0 = dis.readByte();
         byte m1 = dis.readByte();
         byte ver = dis.readByte();
-        if (m0 != MAGIC_0 || m1 != MAGIC_1 || ver != FORMAT_VERSION) {
-            throw new IOException("Invalid hidden-masks state header");
+        if (m0 != MAGIC_0 || m1 != MAGIC_1 || (ver != FORMAT_V1 && ver != FORMAT_V2)) {
+            throw new IOException("Invalid mask state header");
         }
-        return readMask(dis);
+        return readMask(dis, ver);
     }
 
     /**
-     * Computes a bounding {@link Mask} covering all coordinates whose hidden status may have changed
+     * Computes a bounding {@link Mask} covering all coordinates whose membership may have changed
      * between {@code prev} and {@code curr}. Returns {@link Mask#NONE} when unchanged.
      */
     public static Mask computeDeltaMask(Mask prev, Mask curr) {
@@ -68,14 +69,14 @@ public final class HiddenMaskIO {
         List<CombinedMask.MaskLayer> currLayers = extractLayers(curr);
         if (prevLayers.isEmpty() && currLayers.isEmpty()) return Mask.NONE;
 
-        boolean anySubtract = false;
+        boolean nonCommutative = false;
         List<LayerKey> prevKeys = new ArrayList<>(prevLayers.size());
         Map<LayerKey, Mask> prevMap = new LinkedHashMap<>();
         for (CombinedMask.MaskLayer layer : prevLayers) {
-            if (!layer.value()) anySubtract = true;
+            if (layer.op() != CombinedMask.Op.OR) nonCommutative = true;
             LayerKey key = encodeLayerKey(layer);
             prevKeys.add(key);
-            if (layer.mask() != Mask.ALL && layer.mask() != Mask.NONE) {
+            if (layer.mask() != Mask.NONE) {
                 prevMap.put(key, layer.mask());
             }
         }
@@ -83,36 +84,45 @@ public final class HiddenMaskIO {
         List<LayerKey> currKeys = new ArrayList<>(currLayers.size());
         Map<LayerKey, Mask> currMap = new LinkedHashMap<>();
         for (CombinedMask.MaskLayer layer : currLayers) {
-            if (!layer.value()) anySubtract = true;
+            if (layer.op() != CombinedMask.Op.OR) nonCommutative = true;
             LayerKey key = encodeLayerKey(layer);
             currKeys.add(key);
-            if (layer.mask() != Mask.ALL && layer.mask() != Mask.NONE) {
+            if (layer.mask() != Mask.NONE) {
                 currMap.put(key, layer.mask());
             }
         }
 
-        if (anySubtract) {
+        if (nonCommutative) {
             if (prevKeys.equals(currKeys)) return Mask.NONE;
             CombinedMask union = new CombinedMask();
             Map<LayerKey, Mask> allShapes = new LinkedHashMap<>();
             allShapes.putAll(prevMap);
             allShapes.putAll(currMap);
             for (Mask m : allShapes.values()) {
-                union.add(m, true);
+                if (m == Mask.ALL) {
+                    // e.g. synthetic base ALL when first op is NOT/AND: only Include ALL if no other shapes bound it
+                    continue;
+                }
+                union.add(m, CombinedMask.Op.OR);
             }
-            return union.size() == 0 ? Mask.NONE : union;
+            if (union.size() == 0) {
+                return (prevMap.containsValue(Mask.ALL) || currMap.containsValue(Mask.ALL)) ? Mask.ALL : Mask.NONE;
+            }
+            return union;
         }
 
-        // Pure union of hidden shapes: order-independent symmetric difference
+        // Pure OR union of shapes: order-independent symmetric difference
         CombinedMask delta = new CombinedMask();
         for (Map.Entry<LayerKey, Mask> e : prevMap.entrySet()) {
             if (!currMap.containsKey(e.getKey())) {
-                delta.add(e.getValue(), true);
+                if (e.getValue() == Mask.ALL) return Mask.ALL;
+                delta.add(e.getValue(), CombinedMask.Op.OR);
             }
         }
         for (Map.Entry<LayerKey, Mask> e : currMap.entrySet()) {
             if (!prevMap.containsKey(e.getKey())) {
-                delta.add(e.getValue(), true);
+                if (e.getValue() == Mask.ALL) return Mask.ALL;
+                delta.add(e.getValue(), CombinedMask.Op.OR);
             }
         }
         return delta.size() == 0 ? Mask.NONE : delta;
@@ -123,14 +133,14 @@ public final class HiddenMaskIO {
         if (mask instanceof CombinedMask cm) {
             return cm.size() == 0 ? List.of() : cm.getLayers();
         }
-        return List.of(new CombinedMask.MaskLayer(mask, true));
+        return List.of(new CombinedMask.MaskLayer(mask, CombinedMask.Op.OR));
     }
 
     private static LayerKey encodeLayerKey(CombinedMask.MaskLayer layer) {
         try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
             DataOutputStream dos = new DataOutputStream(baos);
-            dos.writeBoolean(layer.value());
+            dos.writeByte(layer.op().ordinal());
             writeMask(layer.mask(), dos);
             dos.flush();
             return new LayerKey(baos.toByteArray());
@@ -176,6 +186,10 @@ public final class HiddenMaskIO {
             out.writeByte(TAG_BLUR);
             out.writeInt(blur.getSize());
             writeCombined(blur.getMasks(), out);
+        } else if (mask instanceof ActivityMask act) {
+            out.writeByte(TAG_ACTIVITY);
+            out.writeLong(act.getMinInhabitedTime());
+            out.writeInt(act.getRadius());
         } else if (mask instanceof CombinedMask cm) {
             if (cm.size() == 0) {
                 out.writeByte(TAG_NONE);
@@ -192,12 +206,12 @@ public final class HiddenMaskIO {
         List<CombinedMask.MaskLayer> layers = cm.getLayers();
         out.writeInt(layers.size());
         for (CombinedMask.MaskLayer layer : layers) {
-            out.writeBoolean(layer.value());
+            out.writeByte(layer.op().ordinal());
             writeMask(layer.mask(), out);
         }
     }
 
-    private static Mask readMask(DataInput in) throws IOException {
+    private static Mask readMask(DataInput in, byte ver) throws IOException {
         byte tag = in.readByte();
         return switch (tag) {
             case TAG_NONE -> Mask.NONE;
@@ -224,22 +238,31 @@ public final class HiddenMaskIO {
             }
             case TAG_BLUR -> {
                 int size = in.readInt();
-                CombinedMask inner = readCombined(in);
+                CombinedMask inner = readCombined(in, ver);
                 yield new BlurMask(inner, size);
             }
-            case TAG_COMBINED -> readCombined(in);
-            default -> throw new IOException("Unknown hidden-masks tag: " + tag);
+            case TAG_ACTIVITY -> new ActivityMask(in.readLong(), in.readInt());
+            case TAG_COMBINED -> readCombined(in, ver);
+            default -> throw new IOException("Unknown mask tag: " + tag);
         };
     }
 
-    private static CombinedMask readCombined(DataInput in) throws IOException {
+    private static CombinedMask readCombined(DataInput in, byte ver) throws IOException {
         int count = in.readInt();
         if (count < 0 || count > 1_000_000) throw new IOException("Invalid combined mask layer count: " + count);
         CombinedMask cm = new CombinedMask();
+        CombinedMask.Op[] ops = CombinedMask.Op.values();
         for (int i = 0; i < count; i++) {
-            boolean value = in.readBoolean();
-            Mask sub = readMask(in);
-            cm.addLayerRaw(sub, value);
+            CombinedMask.Op op;
+            if (ver == FORMAT_V1) {
+                op = in.readBoolean() ? CombinedMask.Op.OR : CombinedMask.Op.NOT;
+            } else {
+                int ord = in.readUnsignedByte();
+                if (ord >= ops.length) throw new IOException("Invalid CombinedMask.Op ordinal: " + ord);
+                op = ops[ord];
+            }
+            Mask sub = readMask(in, ver);
+            cm.addLayerRaw(sub, op);
         }
         return cm;
     }

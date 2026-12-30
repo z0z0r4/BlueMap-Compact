@@ -26,9 +26,8 @@ package de.bluecolored.bluemap.common.rendermanager;
 
 import com.flowpowered.math.vector.Vector2i;
 import de.bluecolored.bluemap.core.logger.Logger;
-import de.bluecolored.bluemap.core.map.ActivityMaskScanner;
 import de.bluecolored.bluemap.core.map.BmMap;
-import de.bluecolored.bluemap.core.map.renderstate.TileInfoRegion;
+import de.bluecolored.bluemap.core.map.MapSettings;
 import de.bluecolored.bluemap.core.map.renderstate.TileState;
 import de.bluecolored.bluemap.core.util.Grid;
 import de.bluecolored.bluemap.core.world.World;
@@ -38,7 +37,10 @@ import lombok.NonNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -81,13 +83,27 @@ public class MapUpdatePreparationTask implements MapRenderTask {
         try {
             if (cancelled) return;
 
-            // do work
             boolean fullMapScope = (center == null || radius == null || radius < 0);
+
+            // Bind any ActivityMask nodes first so region bounds & tile eligibility are exact
+            this.scanningActivityMask = map.hasActivityMasks();
+            this.progress = 0d;
+            map.ensureMasksBound((done, total) -> {
+                this.phaseDoneRegions = done;
+                this.phaseTotalRegions = total;
+                if (total > 0) {
+                    this.progress = Math.clamp(done / (double) total, 0d, 1d);
+                }
+            });
+            this.scanningActivityMask = false;
+
+            if (cancelled) return;
+
             Collection<Vector2i> regions = findRegions();
             if (regions == null) return;
             if (regions.isEmpty()) {
-                if (fullMapScope && map.hasHiddenDelta()) {
-                    map.commitHiddenMaskState();
+                if (fullMapScope && map.hasMaskDelta()) {
+                    map.commitMaskStates();
                     map.save();
                 }
                 return;
@@ -98,7 +114,6 @@ public class MapUpdatePreparationTask implements MapRenderTask {
 
             if (cancelled) return;
 
-            // return created task
             taskConsumer.accept(mapUpdateTask);
         } finally {
             this.scanningActivityMask = false;
@@ -138,27 +153,12 @@ public class MapUpdatePreparationTask implements MapRenderTask {
         return "preparing map '%s' update".formatted(map.getId());
     }
 
-    private Collection<RenderTask> createTasks(Collection<Vector2i> regions, boolean commitHiddenMasks) {
-        boolean activityEnabled = map.getMapSettings().isActivityMaskEnabled();
-        this.scanningActivityMask = activityEnabled;
-        this.progress = 0d;
-        ActivityMaskScanner activityMask = map.getActivityMask((done, total) -> {
-            this.phaseDoneRegions = done;
-            this.phaseTotalRegions = total;
-            if (total > 0) {
-                this.progress = Math.clamp(done / (double) total, 0d, 1d);
-            }
-        });
-        this.scanningActivityMask = false;
-
-        boolean wantFill = map.getMapSettings().isLowresFillMasked();
-        boolean canPreExcludeInactive = (activityMask != null && !wantFill && force == TileUpdateStrategy.FORCE_NONE);
+    private Collection<RenderTask> createTasks(Collection<Vector2i> regions, boolean commitMaskStates) {
+        MapSettings settings = map.getMapSettings();
         Grid regionGrid = map.getWorld().getRegionGrid();
-        Grid chunkGrid = map.getWorld().getChunkGrid();
         Grid tileGrid = map.getHiresModelManager().getTileGrid();
 
         // Sort regions by CellStorage cell locality ((rx>>6, rz>>6) -> (rx>>3, rz>>3) -> (rx, rz))
-        // so MapRegionState & MapTileState cells are read sequentially once instead of thrashing LRU cache!
         ArrayList<Vector2i> sortedRegions = new ArrayList<>(regions);
         sortedRegions.sort((a, b) -> {
             int arx6 = a.getX() >> 6, brx6 = b.getX() >> 6;
@@ -186,7 +186,7 @@ public class MapUpdatePreparationTask implements MapRenderTask {
             long regionLastUpdated = map.getMapRegionState().get(region.getX(), region.getY());
             Vector2i tileMin = regionGrid.getCellMin(region, tileGrid);
             Vector2i tileMax = regionGrid.getCellMax(region, tileGrid);
-            boolean anyRegionWork = !canPreExcludeInactive;
+            boolean anyRegionWork = false;
             double regionWork = 0d;
 
             for (int tx = tileMin.getX(); tx <= tileMax.getX(); tx++) {
@@ -196,41 +196,37 @@ public class MapUpdatePreparationTask implements MapRenderTask {
                     boolean wasHires = (oldState == TileState.RENDERED || oldState == TileState.RENDERED_EDGE);
                     boolean wasLowresOnly = (oldState == TileState.LOW_INHABITED_TIME_LOWRES);
                     boolean hadData = wasHires || wasLowresOnly;
+                    boolean chunkUnavailable = (oldState == TileState.NOT_GENERATED
+                            || (oldState == TileState.MISSING_LIGHT && !settings.isIgnoreMissingLightData())
+                            || oldState == TileState.CHUNK_ERROR);
                     boolean forced = force.test(oldState);
-                    boolean completelyHidden = map.getMapSettings().isTileCompletelyHidden(tile, tileGrid);
+                    boolean completelyHidden = settings.isTileCompletelyHidden(tile, tileGrid);
                     boolean hiddenChanged = map.isCellHiddenDelta(tx, tz, tileGrid);
-                    boolean inside = !completelyHidden && map.getMapSettings().isInsideRenderBoundaries(tile, tileGrid, true);
+                    boolean lowresChanged = map.isCellLowresDelta(tx, tz, tileGrid);
 
-                    if (!inside) {
-                        if (hadData || (oldState == TileState.OUT_OF_BOUNDS && hiddenChanged)) {
-                            anyRegionWork = true;
-                            regionWork += (!completelyHidden && wantFill) ? 0.22d : 0.01d;
-                        } else if (!completelyHidden && wantFill && (forced || hiddenChanged)) {
-                            anyRegionWork = true;
-                            regionWork += 0.22d;
-                        } else if (hiddenChanged) {
-                            anyRegionWork = true;
-                            regionWork += 0.01d;
-                        }
-                        continue;
-                    }
+                    boolean want3D = !completelyHidden && settings.isCellHires(tx, tz, tileGrid);
+                    boolean want2DOnly = !completelyHidden && !want3D && settings.isCellLowresOnly(tx, tz, tileGrid);
 
-                    boolean maskAllowsHires = (activityMask == null || activityMask.isTileActive(tx, tz, tileGrid, chunkGrid));
-                    if (maskAllowsHires) {
+                    if (want3D) {
                         anyRegionWork = true;
-                        regionWork += (wasHires && !forced && !hiddenChanged) ? 0.02d : 1.0d;
-                    } else if (wantFill) {
+                        regionWork += ((wasHires && !hiddenChanged) || chunkUnavailable) && !forced ? 0.02d : 1.0d;
+                    } else if (want2DOnly) {
                         anyRegionWork = true;
-                        if (wasHires && !forced && !hiddenChanged) {
+                        if (wasHires && !forced && !hiddenChanged && !lowresChanged) {
                             regionWork += 0.01d;
-                        } else if (!wasLowresOnly || forced || hiddenChanged) {
+                        } else if (chunkUnavailable && !forced) {
+                            regionWork += 0.005d;
+                        } else if (!wasLowresOnly || forced || hiddenChanged || lowresChanged) {
                             regionWork += 0.22d;
                         } else {
                             regionWork += 0.005d;
                         }
-                    } else if (hadData || hiddenChanged) {
-                        anyRegionWork = true;
-                        regionWork += 0.01d;
+                    } else {
+                        // wantVoid
+                        if (hadData || (oldState == TileState.OUT_OF_BOUNDS && (hiddenChanged || lowresChanged))) {
+                            anyRegionWork = true;
+                            regionWork += 0.01d;
+                        }
                     }
                 }
             }
@@ -243,7 +239,7 @@ public class MapUpdatePreparationTask implements MapRenderTask {
             if (!anyRegionWork) {
                 preExcludedRegions++;
                 if (regionLastUpdated > 0
-                        && map.getMapSettings().isCheckForRemovedRegions()
+                        && settings.isCheckForRemovedRegions()
                         && !map.getWorld().getRegion(region.getX(), region.getY()).exists()) {
                     map.getMapRegionState().delete(region.getX(), region.getY());
                 }
@@ -254,17 +250,16 @@ public class MapUpdatePreparationTask implements MapRenderTask {
         }
 
         if (preExcludedRegions > 0) {
-            Logger.global.logInfo("Prepared map '%s': %d regions scheduled (%d inactive regions pre-excluded)"
+            Logger.global.logInfo("Prepared map '%s': %d regions scheduled (%d excluded regions skipped)"
                     .formatted(map.getId(), regionTasks.size(), preExcludedRegions));
         }
 
         regionTasks.sort(WorldRegionUpdateTask.regionLastUpdatedComparator(WorldRegionUpdateTask.defaultComparator(Vector2i.ZERO)));
 
-        // save map before and after the whole update
         ArrayList<RenderTask> tasks = new ArrayList<>(regionTasks.size() + 2);
         tasks.add(new MapSaveTask(map));
         tasks.addAll(regionTasks);
-        tasks.add(new MapSaveTask(map, commitHiddenMasks));
+        tasks.add(new MapSaveTask(map, commitMaskStates));
 
         return tasks;
     }
@@ -290,29 +285,25 @@ public class MapUpdatePreparationTask implements MapRenderTask {
         Set<Vector2i> regions = new HashSet<>();
         AtomicBoolean anyRegionFound = new AtomicBoolean(false);
 
-        // update all regions in the world-files
         world.listRegions().stream()
                 .peek(_ -> anyRegionFound.set(true))
                 .filter(regionBoundsFilter)
                 .filter(regionRadiusFilter)
                 .forEach(regions::add);
 
-        // no regions could mean the world might be configured incorrectly so we don't update anything to avoid accidentally deleting the entire map
         if (!anyRegionFound.get()) {
             Logger.global.logWarning("No regions found in world '%s', update-task for map '%s' will not be created."
                     .formatted(map.getWorld().getId(), map.getId()));
             return null;
         }
 
-        // also add regions that have a "lastUpdateTime" timestamp in the map-state data
-        // (they might have been rendered before but deleted or hidden now)
-        if (map.getMapSettings().isCheckForRemovedRegions() || map.hasHiddenDelta()) {
+        if (map.getMapSettings().isCheckForRemovedRegions() || map.hasMaskDelta()) {
             boolean checkAllRemoved = map.getMapSettings().isCheckForRemovedRegions();
             try {
                 map.getMapRegionState().forEach((x, z, _) -> {
                     Vector2i region = new Vector2i(x, z);
                     if (regionRadiusFilter.test(region)
-                            && (checkAllRemoved || map.isCellHiddenDelta(x, z, regionGrid))) {
+                            && (checkAllRemoved || map.isCellAnyMaskDelta(x, z, regionGrid))) {
                         regions.add(region);
                     }
                 });
